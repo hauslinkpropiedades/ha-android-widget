@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import cl.hauslink.hawidget.data.AppSettings
 import cl.hauslink.hawidget.data.HaApiClient
 import cl.hauslink.hawidget.data.SettingsStore
+import cl.hauslink.hawidget.worker.HaSyncWorker
 import kotlinx.coroutines.launch
 
 private val BraunBackground = Color(0xFFE8E6E1)
@@ -82,6 +83,8 @@ class SettingsActivity : ComponentActivity() {
                 SettingsScreen(
                     settingsStore = settingsStore,
                     onSaved = {
+                        HaSyncWorker.schedulePeriodic(this)
+                        HaSyncWorker.triggerNow(this)
                         setResult(RESULT_OK)
                         finish()
                     },

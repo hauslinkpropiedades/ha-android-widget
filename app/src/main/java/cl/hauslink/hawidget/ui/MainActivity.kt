@@ -50,7 +50,6 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == RESULT_OK) {
-            HaSyncWorker.enqueueImmediateSync(applicationContext)
             loadConfiguredDashboard(openSettingsIfEmpty = false)
         }
     }
@@ -58,7 +57,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settingsStore = SettingsStore(applicationContext)
-        HaSyncWorker.schedulePeriodic(applicationContext)
+        HaSyncWorker.schedulePeriodic(this)
 
         rootContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#E8E6E1"))

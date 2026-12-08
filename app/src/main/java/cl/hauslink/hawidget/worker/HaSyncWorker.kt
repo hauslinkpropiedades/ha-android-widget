@@ -2,6 +2,7 @@ package cl.hauslink.hawidget.worker
 
 import android.content.Context
 import androidx.glance.appwidget.updateAll
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -10,6 +11,7 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import androidx.work.WorkRequest
 import androidx.work.WorkerParameters
 import cl.hauslink.hawidget.data.EntityState
 import cl.hauslink.hawidget.data.HaApiClient
@@ -40,8 +42,8 @@ class HaSyncWorker(
     }
 
     companion object {
-        const val UNIQUE_PERIODIC_WORK_NAME = "ha_widget_periodic_sync"
-        const val UNIQUE_IMMEDIATE_WORK_NAME = "ha_widget_immediate_sync"
+        const val UNIQUE_PERIODIC_WORK = "ha_widget_periodic_sync"
+        const val UNIQUE_IMMEDIATE_WORK = "ha_widget_immediate_sync"
 
         fun schedulePeriodic(context: Context) {
             val constraints = Constraints.Builder()
@@ -50,16 +52,21 @@ class HaSyncWorker(
 
             val request = PeriodicWorkRequestBuilder<HaSyncWorker>(15, TimeUnit.MINUTES)
                 .setConstraints(constraints)
+                .setBackoffCriteria(
+                    BackoffPolicy.EXPONENTIAL,
+                    WorkRequest.DEFAULT_BACKOFF_DELAY_MILLIS,
+                    TimeUnit.MILLISECONDS,
+                )
                 .build()
 
             WorkManager.getInstance(context.applicationContext).enqueueUniquePeriodicWork(
-                UNIQUE_PERIODIC_WORK_NAME,
+                UNIQUE_PERIODIC_WORK,
                 ExistingPeriodicWorkPolicy.KEEP,
                 request,
             )
         }
 
-        fun enqueueImmediateSync(context: Context) {
+        fun triggerNow(context: Context) {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()
@@ -69,10 +76,15 @@ class HaSyncWorker(
                 .build()
 
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
-                UNIQUE_IMMEDIATE_WORK_NAME,
+                UNIQUE_IMMEDIATE_WORK,
                 ExistingWorkPolicy.REPLACE,
                 request,
             )
+        }
+
+        fun cancelPeriodic(context: Context) {
+            WorkManager.getInstance(context.applicationContext)
+                .cancelUniqueWork(UNIQUE_PERIODIC_WORK)
         }
 
         suspend fun syncNow(context: Context): kotlin.Result<Unit> {
