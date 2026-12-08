@@ -160,7 +160,7 @@ private fun SettingsScreen(
 
         BraunInputField(
             label = "URL Local Home Assistant",
-            placeholder = "http://192.168.1.x:8123",
+            placeholder = "http://192.168.3.245",
             value = haLocalUrl,
             onValueChange = { haLocalUrl = it },
             keyboardType = KeyboardType.Uri,

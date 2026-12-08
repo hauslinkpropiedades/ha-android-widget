@@ -15,7 +15,7 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
 )
 
 data class AppSettings(
-    val haLocalUrl: String = "",
+    val haLocalUrl: String = SettingsStore.DEFAULT_HA_LOCAL_URL,
     val haExternalUrl: String = "",
     val haToken: String = "",
     val dashboardLocalUrl: String = "",
@@ -40,7 +40,7 @@ class SettingsStore(private val context: Context) {
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
         AppSettings(
-            haLocalUrl = prefs[Keys.HA_LOCAL_URL].orEmpty(),
+            haLocalUrl = prefs[Keys.HA_LOCAL_URL].orEmpty().ifBlank { DEFAULT_HA_LOCAL_URL },
             haExternalUrl = prefs[Keys.HA_EXTERNAL_URL].orEmpty(),
             haToken = prefs[Keys.HA_TOKEN].orEmpty(),
             dashboardLocalUrl = prefs[Keys.DASHBOARD_LOCAL_URL].orEmpty(),
@@ -61,4 +61,8 @@ class SettingsStore(private val context: Context) {
     }
 
     private fun normalizeUrl(raw: String): String = raw.trim().trimEnd('/')
+
+    companion object {
+        const val DEFAULT_HA_LOCAL_URL = "http://192.168.3.245"
+    }
 }
