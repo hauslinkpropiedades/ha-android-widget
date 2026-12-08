@@ -28,6 +28,7 @@ import cl.hauslink.hawidget.R
 import cl.hauslink.hawidget.data.AppSettings
 import cl.hauslink.hawidget.data.HaApiClient
 import cl.hauslink.hawidget.data.SettingsStore
+import cl.hauslink.hawidget.worker.HaSyncWorker
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -49,6 +50,7 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == RESULT_OK) {
+            HaSyncWorker.enqueueImmediateSync(applicationContext)
             loadConfiguredDashboard(openSettingsIfEmpty = false)
         }
     }
@@ -56,6 +58,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settingsStore = SettingsStore(applicationContext)
+        HaSyncWorker.schedulePeriodic(applicationContext)
 
         rootContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#E8E6E1"))

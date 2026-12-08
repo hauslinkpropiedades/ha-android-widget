@@ -27,6 +27,10 @@ class HaApiClient(
 ) {
     constructor(settingsStore: SettingsStore) : this({ settingsStore.getSettings() })
 
+    @Volatile
+    var lastChannel: String? = null
+        private set
+
     private val baseClient = OkHttpClient.Builder().build()
 
     private val localClient: OkHttpClient = baseClient.newBuilder()
@@ -111,6 +115,7 @@ class HaApiClient(
                     method = method,
                     jsonBody = jsonBody,
                 )
+                lastChannel = CHANNEL_LOCAL
                 return@withContext Result.success(parser(CHANNEL_LOCAL, body))
             } catch (e: CancellationException) {
                 throw e
@@ -132,6 +137,7 @@ class HaApiClient(
                 method = method,
                 jsonBody = jsonBody,
             )
+            lastChannel = CHANNEL_EXTERNAL
             Result.success(parser(CHANNEL_EXTERNAL, body))
         } catch (e: CancellationException) {
             throw e
