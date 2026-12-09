@@ -11,8 +11,8 @@ android {
         applicationId = "cl.hauslink.hawidget"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
     }
 
     buildTypes {
@@ -32,7 +32,47 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
+}
+
+val publishLocalOta by tasks.registering {
+    group = "distribution"
+    description = "Writes version.json and copies debug APK to Home Assistant www/android-widget"
+    doLast {
+        val apkFile = layout.buildDirectory.file("outputs/apk/debug/app-debug.apk").get().asFile
+        if (!apkFile.exists()) {
+            logger.warn("publishLocalOta: APK not found at ${apkFile.absolutePath}")
+            return@doLast
+        }
+        val targetRoot = file("\\\\HOMEASSISTANT\\config\\www")
+        if (!targetRoot.exists()) {
+            logger.lifecycle("publishLocalOta: Home Assistant SMB share not reachable, skipping copy.")
+            return@doLast
+        }
+        val otaDir = file("\\\\HOMEASSISTANT\\config\\www\\android-widget")
+        if (!otaDir.exists() && !otaDir.mkdirs()) {
+            throw GradleException("Could not create OTA directory: ${otaDir.absolutePath}")
+        }
+        val targetApk = file("${otaDir.absolutePath}\\app-latest.apk")
+        apkFile.copyTo(targetApk, overwrite = true)
+
+        val vCode = android.defaultConfig.versionCode ?: 1
+        val vName = android.defaultConfig.versionName ?: "0.1.0"
+        val versionJson = """
+            {
+              "versionCode": $vCode,
+              "versionName": "$vName",
+              "apkUrl": "http://192.168.3.245/local/android-widget/app-latest.apk"
+            }
+        """.trimIndent() + "\n"
+        file("${otaDir.absolutePath}\\version.json").writeText(versionJson, Charsets.UTF_8)
+        logger.lifecycle("publishLocalOta: Published v$vName ($vCode) to ${otaDir.absolutePath}")
+    }
+}
+
+tasks.matching { it.name == "assembleDebug" }.configureEach {
+    finalizedBy(publishLocalOta)
 }
 
 dependencies {

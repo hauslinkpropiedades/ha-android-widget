@@ -2,7 +2,9 @@ package cl.hauslink.hawidget.ui
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -23,6 +25,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -41,17 +44,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import cl.hauslink.hawidget.BuildConfig
 import cl.hauslink.hawidget.data.AppSettings
 import cl.hauslink.hawidget.data.HaApiClient
+import cl.hauslink.hawidget.data.OtaCheckResult
+import cl.hauslink.hawidget.data.OtaReleaseInfo
+import cl.hauslink.hawidget.data.OtaUpdater
 import cl.hauslink.hawidget.data.SettingsStore
 import cl.hauslink.hawidget.worker.HaSyncWorker
 import kotlinx.coroutines.launch
+import java.io.File
 
 private val BraunBackground = Color(0xFFE8E6E1)
 private val BraunSurface = Color(0xFFF4F3EF)
@@ -60,6 +69,7 @@ private val BraunMuted = Color(0xFF5C5A55)
 private val BraunBorder = Color(0xFFC8C4BC)
 private val BraunSuccess = Color(0xFF2E5E3E)
 private val BraunError = Color(0xFF9E2A2B)
+private val BraunOrange = Color(0xFFEA580C)
 
 class SettingsActivity : ComponentActivity() {
 
@@ -101,11 +111,22 @@ private sealed interface ConnectionTestState {
     data class Error(val message: String) : ConnectionTestState
 }
 
+private sealed interface OtaUiState {
+    data object Idle : OtaUiState
+    data object Checking : OtaUiState
+    data class UpToDate(val versionName: String, val versionCode: Int) : OtaUiState
+    data class UpdateAvailable(val release: OtaReleaseInfo) : OtaUiState
+    data class Downloading(val release: OtaReleaseInfo, val progressPercent: Int) : OtaUiState
+    data class ReadyToInstall(val release: OtaReleaseInfo, val apkFile: File) : OtaUiState
+    data class Error(val message: String) : OtaUiState
+}
+
 @Composable
 private fun SettingsScreen(
     settingsStore: SettingsStore,
     onSaved: () -> Unit,
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var haLocalUrl by remember { mutableStateOf("") }
@@ -117,14 +138,17 @@ private fun SettingsScreen(
     var tokenVisible by remember { mutableStateOf(false) }
     var isSaving by remember { mutableStateOf(false) }
     var testState by remember { mutableStateOf<ConnectionTestState>(ConnectionTestState.Idle) }
+    var otaState by remember { mutableStateOf<OtaUiState>(OtaUiState.Idle) }
+    var pendingInstallFile by remember { mutableStateOf<File?>(null) }
 
-    LaunchedEffect(Unit) {
-        val loaded = settingsStore.getSettings()
-        haLocalUrl = loaded.haLocalUrl
-        haExternalUrl = loaded.haExternalUrl
-        haToken = loaded.haToken
-        dashboardLocalUrl = loaded.dashboardLocalUrl
-        dashboardExternalUrl = loaded.dashboardExternalUrl
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        val file = pendingInstallFile
+        if (file != null && file.exists() && OtaUpdater.canInstallPackages(context)) {
+            pendingInstallFile = null
+            OtaUpdater.launchApkInstaller(context, file)
+        }
     }
 
     fun currentFormSettings(): AppSettings = AppSettings(
@@ -134,6 +158,73 @@ private fun SettingsScreen(
         dashboardLocalUrl = dashboardLocalUrl,
         dashboardExternalUrl = dashboardExternalUrl,
     )
+
+    fun runOtaCheck(settings: AppSettings) {
+        if (otaState is OtaUiState.Checking || otaState is OtaUiState.Downloading) return
+        otaState = OtaUiState.Checking
+        scope.launch {
+            val result = OtaUpdater.checkForUpdate(settings)
+            otaState = result.fold(
+                onSuccess = { check ->
+                    when (check) {
+                        is OtaCheckResult.UpdateAvailable -> OtaUiState.UpdateAvailable(check.release)
+                        is OtaCheckResult.UpToDate -> OtaUiState.UpToDate(
+                            versionName = check.latestVersionName,
+                            versionCode = check.latestVersionCode,
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    OtaUiState.Error(error.message ?: "Error al buscar actualizaciones")
+                },
+            )
+        }
+    }
+
+    fun triggerInstallOrPermission(release: OtaReleaseInfo, apkFile: File) {
+        if (OtaUpdater.canInstallPackages(context)) {
+            OtaUpdater.launchApkInstaller(context, apkFile)
+        } else {
+            pendingInstallFile = apkFile
+            otaState = OtaUiState.ReadyToInstall(release, apkFile)
+            unknownSourcesLauncher.launch(OtaUpdater.createUnknownSourcesIntent(context))
+        }
+    }
+
+    fun startOtaDownload(release: OtaReleaseInfo) {
+        if (otaState is OtaUiState.Downloading) return
+        val snapshot = currentFormSettings()
+        otaState = OtaUiState.Downloading(release, 0)
+        scope.launch {
+            val downloadResult = OtaUpdater.downloadApk(
+                context = context,
+                release = release,
+                settings = snapshot,
+                onProgress = { pct ->
+                    otaState = OtaUiState.Downloading(release, pct)
+                },
+            )
+            downloadResult.fold(
+                onSuccess = { file ->
+                    otaState = OtaUiState.ReadyToInstall(release, file)
+                    triggerInstallOrPermission(release, file)
+                },
+                onFailure = { error ->
+                    otaState = OtaUiState.Error(error.message ?: "Error al descargar el APK")
+                },
+            )
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        val loaded = settingsStore.getSettings()
+        haLocalUrl = loaded.haLocalUrl
+        haExternalUrl = loaded.haExternalUrl
+        haToken = loaded.haToken
+        dashboardLocalUrl = loaded.dashboardLocalUrl
+        dashboardExternalUrl = loaded.dashboardExternalUrl
+        runOtaCheck(loaded)
+    }
 
     Column(
         modifier = Modifier
@@ -312,6 +403,179 @@ private fun SettingsScreen(
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
             )
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+
+        OtaUpdateSection(
+            otaState = otaState,
+            onCheckClick = { runOtaCheck(currentFormSettings()) },
+            onDownloadInstallClick = { release -> startOtaDownload(release) },
+            onInstallExistingClick = { release, file -> triggerInstallOrPermission(release, file) },
+        )
+    }
+}
+
+@Composable
+private fun OtaUpdateSection(
+    otaState: OtaUiState,
+    onCheckClick: () -> Unit,
+    onDownloadInstallClick: (OtaReleaseInfo) -> Unit,
+    onInstallExistingClick: (OtaReleaseInfo, File) -> Unit,
+) {
+    Surface(
+        color = BraunSurface,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, BraunBorder),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = "ACTUALIZACIONES (OTA)",
+                color = BraunMuted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 1.4.sp,
+            )
+            Text(
+                text = "Versión instalada: v${BuildConfig.VERSION_NAME} (código ${BuildConfig.VERSION_CODE})",
+                color = BraunInk,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = "Origen: Home Assistant local (/local/android-widget/version.json)",
+                color = BraunMuted,
+                fontSize = 12.sp,
+            )
+
+            OutlinedButton(
+                onClick = onCheckClick,
+                enabled = otaState !is OtaUiState.Checking && otaState !is OtaUiState.Downloading,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, BraunInk),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = BraunSurface,
+                    contentColor = BraunInk,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp),
+            ) {
+                if (otaState is OtaUiState.Checking) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            color = BraunInk,
+                            strokeWidth = 2.dp,
+                        )
+                        Text(
+                            text = "Buscando actualización...",
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "Buscar actualización",
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+
+            when (otaState) {
+                OtaUiState.Idle, OtaUiState.Checking -> Unit
+                is OtaUiState.UpToDate -> {
+                    StatusBanner(
+                        text = "App actualizada (última: v${otaState.versionName} · código ${otaState.versionCode})",
+                        accentColor = BraunSuccess,
+                    )
+                }
+                is OtaUiState.UpdateAvailable -> {
+                    StatusBanner(
+                        text = "Nueva versión disponible: v${otaState.release.versionName} (código ${otaState.release.versionCode})",
+                        accentColor = BraunOrange,
+                    )
+                    Button(
+                        onClick = { onDownloadInstallClick(otaState.release) },
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = BraunOrange,
+                            contentColor = Color.White,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp),
+                    ) {
+                        Text(
+                            text = "Descargar e instalar",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+                is OtaUiState.Downloading -> {
+                    val pctLabel = if (otaState.progressPercent >= 0) {
+                        "Descargando v${otaState.release.versionName}... ${otaState.progressPercent}%"
+                    } else {
+                        "Descargando v${otaState.release.versionName}..."
+                    }
+                    Text(
+                        text = pctLabel,
+                        color = BraunInk,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    if (otaState.progressPercent >= 0) {
+                        LinearProgressIndicator(
+                            progress = { otaState.progressPercent / 100f },
+                            color = BraunOrange,
+                            trackColor = BraunBorder,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            color = BraunOrange,
+                            trackColor = BraunBorder,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                is OtaUiState.ReadyToInstall -> {
+                    StatusBanner(
+                        text = "APK descargado (v${otaState.release.versionName}). Otorga el permiso de instalación si se solicita.",
+                        accentColor = BraunSuccess,
+                    )
+                    Button(
+                        onClick = { onInstallExistingClick(otaState.release, otaState.apkFile) },
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = BraunInk,
+                            contentColor = BraunSurface,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp),
+                    ) {
+                        Text(
+                            text = "Instalar APK",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+                is OtaUiState.Error -> {
+                    StatusBanner(
+                        text = otaState.message,
+                        accentColor = BraunError,
+                    )
+                }
+            }
         }
     }
 }

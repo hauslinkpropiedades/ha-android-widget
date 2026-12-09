@@ -29,6 +29,7 @@ data class WidgetStateSnapshot(
     val isConnected: Boolean = false,
     val updatedAtMillis: Long = 0L,
     val errorMessage: String? = null,
+    val selectedClimateZone: String = HaEntitiesConfig.CLIMATE_ZONE_ALL,
 )
 
 class WidgetStateStore(private val context: Context) {
@@ -39,6 +40,7 @@ class WidgetStateStore(private val context: Context) {
         val IS_CONNECTED = booleanPreferencesKey("is_connected")
         val UPDATED_AT_MILLIS = longPreferencesKey("updated_at_millis")
         val ERROR_MESSAGE = stringPreferencesKey("error_message")
+        val SELECTED_CLIMATE_ZONE = stringPreferencesKey("selected_climate_zone")
     }
 
     val snapshotFlow: Flow<WidgetStateSnapshot> = context.widgetStateDataStore.data.map { prefs ->
@@ -48,10 +50,20 @@ class WidgetStateStore(private val context: Context) {
             isConnected = prefs[Keys.IS_CONNECTED] ?: false,
             updatedAtMillis = prefs[Keys.UPDATED_AT_MILLIS] ?: 0L,
             errorMessage = prefs[Keys.ERROR_MESSAGE],
+            selectedClimateZone = prefs[Keys.SELECTED_CLIMATE_ZONE]
+                ?.takeIf { it.isNotBlank() }
+                ?: HaEntitiesConfig.CLIMATE_ZONE_ALL,
         )
     }
 
     suspend fun getSnapshot(): WidgetStateSnapshot = snapshotFlow.first()
+
+    suspend fun setSelectedClimateZone(zone: String) {
+        val normalized = zone.trim().ifBlank { HaEntitiesConfig.CLIMATE_ZONE_ALL }
+        context.widgetStateDataStore.edit { prefs ->
+            prefs[Keys.SELECTED_CLIMATE_ZONE] = normalized
+        }
+    }
 
     suspend fun saveSuccess(
         entities: Map<String, EntityState>,

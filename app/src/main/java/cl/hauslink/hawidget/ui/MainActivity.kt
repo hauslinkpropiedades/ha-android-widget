@@ -3,6 +3,7 @@ package cl.hauslink.hawidget.ui
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.Gravity
@@ -15,9 +16,12 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
@@ -27,9 +31,13 @@ import androidx.lifecycle.lifecycleScope
 import cl.hauslink.hawidget.R
 import cl.hauslink.hawidget.data.AppSettings
 import cl.hauslink.hawidget.data.HaApiClient
+import cl.hauslink.hawidget.data.OtaCheckResult
+import cl.hauslink.hawidget.data.OtaReleaseInfo
+import cl.hauslink.hawidget.data.OtaUpdater
 import cl.hauslink.hawidget.data.SettingsStore
 import cl.hauslink.hawidget.worker.HaSyncWorker
 import kotlinx.coroutines.launch
+import java.io.File
 
 class MainActivity : ComponentActivity() {
 
@@ -37,6 +45,11 @@ class MainActivity : ComponentActivity() {
     private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
     private lateinit var settingsButton: ImageButton
+
+    private lateinit var otaBannerContainer: LinearLayout
+    private lateinit var otaBannerLabel: TextView
+    private lateinit var otaBannerAction: Button
+    private lateinit var otaBannerClose: TextView
 
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -46,11 +59,25 @@ class MainActivity : ComponentActivity() {
     private var activeExternalUrl: String = ""
     private var fallbackAttempted: Boolean = false
 
+    private var availableRelease: OtaReleaseInfo? = null
+    private var pendingInstallApk: File? = null
+    private var isDownloadingOta: Boolean = false
+
     private val settingsLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == RESULT_OK) {
             loadConfiguredDashboard(openSettingsIfEmpty = false)
+        }
+    }
+
+    private val unknownSourcesLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val apkFile = pendingInstallApk
+        if (apkFile != null && apkFile.exists() && OtaUpdater.canInstallPackages(this)) {
+            pendingInstallApk = null
+            OtaUpdater.launchApkInstaller(this, apkFile)
         }
     }
 
@@ -65,6 +92,7 @@ class MainActivity : ComponentActivity() {
 
         webView = createConfiguredWebView()
         settingsButton = createSettingsButton()
+        otaBannerContainer = createOtaBanner()
 
         rootContainer.addView(
             webView,
@@ -82,6 +110,16 @@ class MainActivity : ComponentActivity() {
         }
         rootContainer.addView(settingsButton, buttonParams)
 
+        val bannerMarginPx = dpToPx(12)
+        val bannerParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            gravity = Gravity.TOP
+            setMargins(bannerMarginPx, bannerMarginPx, bannerMarginPx, 0)
+        }
+        rootContainer.addView(otaBannerContainer, bannerParams)
+
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             val params = settingsButton.layoutParams as FrameLayout.LayoutParams
@@ -92,6 +130,15 @@ class MainActivity : ComponentActivity() {
                 baseMarginPx + bars.bottom,
             )
             settingsButton.layoutParams = params
+
+            val otaParams = otaBannerContainer.layoutParams as FrameLayout.LayoutParams
+            otaParams.setMargins(
+                bannerMarginPx + bars.left,
+                bannerMarginPx + bars.top,
+                bannerMarginPx + bars.right,
+                0,
+            )
+            otaBannerContainer.layoutParams = otaParams
             insets
         }
 
@@ -121,6 +168,8 @@ class MainActivity : ComponentActivity() {
                 currentSettings = settingsStore.getSettings()
             }
         }
+
+        checkOtaSilently()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -147,6 +196,66 @@ class MainActivity : ComponentActivity() {
 
     private fun openSettings() {
         settingsLauncher.launch(Intent(this, SettingsActivity::class.java))
+    }
+
+    private fun checkOtaSilently() {
+        lifecycleScope.launch {
+            val settings = settingsStore.getSettings()
+            currentSettings = settings
+            OtaUpdater.checkForUpdate(settings).onSuccess { result ->
+                if (result is OtaCheckResult.UpdateAvailable) {
+                    availableRelease = result.release
+                    otaBannerLabel.text = "Nueva versión v${result.release.versionName}"
+                    otaBannerAction.text = "Descargar e instalar"
+                    otaBannerAction.isEnabled = true
+                    otaBannerContainer.visibility = View.VISIBLE
+                }
+            }
+        }
+    }
+
+    private fun downloadAndInstallOta(release: OtaReleaseInfo) {
+        if (isDownloadingOta) return
+        isDownloadingOta = true
+        otaBannerAction.isEnabled = false
+        otaBannerAction.text = "0%"
+        otaBannerLabel.text = "Descargando v${release.versionName}..."
+
+        lifecycleScope.launch {
+            val settings = settingsStore.getSettings()
+            val result = OtaUpdater.downloadApk(
+                context = applicationContext,
+                release = release,
+                settings = settings,
+                onProgress = { pct ->
+                    otaBannerAction.text = if (pct >= 0) "$pct%" else "..."
+                },
+            )
+            isDownloadingOta = false
+            result.fold(
+                onSuccess = { apkFile ->
+                    if (OtaUpdater.canInstallPackages(this@MainActivity)) {
+                        otaBannerLabel.text = "Instalando v${release.versionName}..."
+                        otaBannerAction.text = "Instalar"
+                        otaBannerAction.isEnabled = true
+                        OtaUpdater.launchApkInstaller(this@MainActivity, apkFile)
+                    } else {
+                        pendingInstallApk = apkFile
+                        otaBannerLabel.text = "Permite instalar apps desconocidas"
+                        otaBannerAction.text = "Instalar"
+                        otaBannerAction.isEnabled = true
+                        unknownSourcesLauncher.launch(
+                            OtaUpdater.createUnknownSourcesIntent(this@MainActivity)
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    otaBannerLabel.text = error.message ?: "Error al descargar"
+                    otaBannerAction.text = "Reintentar"
+                    otaBannerAction.isEnabled = true
+                },
+            )
+        }
     }
 
     private fun loadConfiguredDashboard(openSettingsIfEmpty: Boolean) {
@@ -240,6 +349,7 @@ class MainActivity : ComponentActivity() {
                     customViewCallback = callback
                     webView.visibility = View.GONE
                     settingsButton.visibility = View.GONE
+                    otaBannerContainer.visibility = View.GONE
                     rootContainer.addView(
                         view,
                         FrameLayout.LayoutParams(
@@ -264,6 +374,77 @@ class MainActivity : ComponentActivity() {
         customViewCallback = null
         webView.visibility = View.VISIBLE
         settingsButton.visibility = View.VISIBLE
+    }
+
+    private fun createOtaBanner(): LinearLayout {
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpToPx(12).toFloat()
+            setColor(Color.parseColor("#F4F3EF"))
+            setStroke(dpToPx(1), Color.parseColor("#C8C4BC"))
+        }
+
+        val actionBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpToPx(8).toFloat()
+            setColor(Color.parseColor("#EA580C"))
+        }
+
+        otaBannerLabel = TextView(this).apply {
+            setTextColor(Color.parseColor("#1C1C1A"))
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f,
+            )
+        }
+
+        otaBannerAction = Button(this).apply {
+            text = "Descargar e instalar"
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            isAllCaps = false
+            background = actionBg
+            setPadding(dpToPx(12), dpToPx(6), dpToPx(12), dpToPx(6))
+            minHeight = 0
+            minimumHeight = 0
+            setOnClickListener {
+                val apk = pendingInstallApk
+                if (apk != null && apk.exists() && OtaUpdater.canInstallPackages(this@MainActivity)) {
+                    pendingInstallApk = null
+                    OtaUpdater.launchApkInstaller(this@MainActivity, apk)
+                    return@setOnClickListener
+                }
+                availableRelease?.let { release ->
+                    downloadAndInstallOta(release)
+                }
+            }
+        }
+
+        otaBannerClose = TextView(this).apply {
+            text = "×"
+            setTextColor(Color.parseColor("#6E6D68"))
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dpToPx(10), dpToPx(2), dpToPx(4), dpToPx(2))
+            setOnClickListener {
+                otaBannerContainer.visibility = View.GONE
+            }
+        }
+
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = bg
+            elevation = dpToPx(6).toFloat()
+            setPadding(dpToPx(12), dpToPx(10), dpToPx(10), dpToPx(10))
+            visibility = View.GONE
+            addView(otaBannerLabel)
+            addView(otaBannerAction)
+            addView(otaBannerClose)
+        }
     }
 
     private fun createSettingsButton(): ImageButton {

@@ -98,19 +98,26 @@ class HaSyncWorker(
                 statesResult.fold(
                     onSuccess = { allStates ->
                         val filtered = mutableMapOf<String, EntityState>()
-                        var autoEnergyEntity: EntityState? = null
+                        var fallbackWeather: EntityState? = null
 
                         allStates.forEach { entity ->
-                            if (entity.entityId in HaEntitiesConfig.TRACKED_ENTITY_IDS) {
-                                filtered[entity.entityId] = entity
-                            }
-                            if (autoEnergyEntity == null && isDinEnergySensor(entity)) {
-                                autoEnergyEntity = entity
+                            when {
+                                entity.entityId in HaEntitiesConfig.TRACKED_ENTITY_IDS -> {
+                                    filtered[entity.entityId] = trimEntityIfClimate(entity)
+                                }
+                                HaEntitiesConfig.isNonAnwoClimate(entity) -> {
+                                    filtered[entity.entityId] = trimEntityIfClimate(entity)
+                                }
+                                fallbackWeather == null && entity.entityId.startsWith("weather.") -> {
+                                    fallbackWeather = entity
+                                }
                             }
                         }
 
-                        autoEnergyEntity?.let { energyEntity ->
-                            filtered[HaEntitiesConfig.DIN_ENERGY_AUTO_KEY] = energyEntity
+                        if (!filtered.containsKey(HaEntitiesConfig.WEATHER)) {
+                            fallbackWeather?.let { weatherEntity ->
+                                filtered[HaEntitiesConfig.WEATHER_FALLBACK_KEY] = weatherEntity
+                            }
                         }
 
                         val channel = haApiClient.lastChannel ?: HaApiClient.CHANNEL_LOCAL
@@ -136,11 +143,22 @@ class HaSyncWorker(
             }
         }
 
-        private fun isDinEnergySensor(entity: EntityState): Boolean {
-            if (!entity.entityId.startsWith("sensor.")) return false
-            if (!entity.entityId.contains("disyuntor", ignoreCase = true)) return false
-            val unit = entity.attributes["unit_of_measurement"]?.trim() ?: return false
-            return unit.equals("kWh", ignoreCase = true)
+        private val CLIMATE_ALLOWED_ATTRS = setOf(
+            "friendly_name",
+            "current_temperature",
+            "temperature",
+            "min_temp",
+            "max_temp",
+            "target_temp_step",
+            "fan_mode",
+            "hvac_modes",
+            "fan_modes",
+        )
+
+        private fun trimEntityIfClimate(entity: EntityState): EntityState {
+            if (!entity.entityId.startsWith("climate.")) return entity
+            val trimmedAttrs = entity.attributes.filterKeys { it in CLIMATE_ALLOWED_ATTRS }
+            return entity.copy(attributes = trimmedAttrs)
         }
     }
 }

@@ -5,19 +5,64 @@ data class LightEntityConfig(
     val label: String,
 )
 
-data class ClimateEntityConfig(
+data class ClimateSlotConfig(
+    val key: String,
+    val fallbackEntityId: String,
+    val label: String,
+    val tokens: List<String>,
+)
+
+data class ResolvedClimateUnit(
+    val key: String,
     val entityId: String,
     val label: String,
+    val exists: Boolean,
+    val mode: String,
+    val isOn: Boolean,
+    val currentTemp: Double?,
+    val targetTemp: Double?,
+    val minTemp: Double,
+    val maxTemp: Double,
+    val step: Double,
+    val fanMode: String,
 )
 
 object HaEntitiesConfig {
     const val WEATHER = "weather.casa"
+    const val WEATHER_FALLBACK_KEY = "weather.__auto__"
 
-    const val MIDEA_KITO = "climate.150633096223053_climate"
-    val CLIMATES = listOf(
-        ClimateEntityConfig(
-            entityId = MIDEA_KITO,
-            label = "Midea Kito",
+    const val CLIMATE_ZONE_ALL = "all"
+
+    val CLIMATE_SLOTS = listOf(
+        ClimateSlotConfig(
+            key = "kito",
+            fallbackEntityId = "climate.150633096362223_climate",
+            label = "Kito",
+            tokens = listOf("kito", "150633096362223"),
+        ),
+        ClimateSlotConfig(
+            key = "living",
+            fallbackEntityId = "climate.150633096351422_climate",
+            label = "Living",
+            tokens = listOf("living", "sala", "150633096351422"),
+        ),
+        ClimateSlotConfig(
+            key = "matrim",
+            fallbackEntityId = "climate.150633096351388_climate",
+            label = "Matrim",
+            tokens = listOf("matrim", "principal", "master", "150633096351388"),
+        ),
+        ClimateSlotConfig(
+            key = "angeles",
+            fallbackEntityId = "climate.150633096351406_climate",
+            label = "Ángeles",
+            tokens = listOf("angel", "angeles", "ángeles", "150633096351406"),
+        ),
+        ClimateSlotConfig(
+            key = "pasillo",
+            fallbackEntityId = "climate.151732607976063_climate",
+            label = "Pasillo",
+            tokens = listOf("pasillo", "comedor", "151732607976063"),
         ),
     )
 
@@ -27,7 +72,8 @@ object HaEntitiesConfig {
     const val POWER_WATTS = "sensor.pasillo_disyuntor_inteligente_tipo_riel_potencia_disyuntor"
     const val POWER_VOLTAGE = "sensor.pasillo_disyuntor_inteligente_tipo_riel_voltaje_disyuntor"
     const val POWER_CURRENT = "sensor.pasillo_disyuntor_inteligente_tipo_riel_corriente_disyuntor"
-    const val DIN_ENERGY_AUTO_KEY = "sensor.__din_energy_auto__"
+    const val CURRENT_ALERT_THRESHOLD = "input_number.umbral_exceso_amperes"
+    const val DEFAULT_CURRENT_ALERT_AMPS = 34.0
 
     val LIGHTS = listOf(
         LightEntityConfig(
@@ -50,12 +96,104 @@ object HaEntitiesConfig {
 
     val TRACKED_ENTITY_IDS: Set<String> = buildSet {
         add(WEATHER)
-        CLIMATES.forEach { add(it.entityId) }
+        CLIMATE_SLOTS.forEach { add(it.fallbackEntityId) }
         add(GATE_SENSOR)
         add(GATE_SWITCH)
         add(POWER_WATTS)
         add(POWER_VOLTAGE)
         add(POWER_CURRENT)
+        add(CURRENT_ALERT_THRESHOLD)
         LIGHTS.forEach { add(it.entityId) }
+    }
+
+    fun isNonAnwoClimate(entity: EntityState): Boolean {
+        if (!entity.entityId.startsWith("climate.")) return false
+        val idLower = entity.entityId.lowercase()
+        val nameLower = entity.attributes["friendly_name"]?.lowercase().orEmpty()
+        return !idLower.contains("anwo") && !nameLower.contains("anwo")
+    }
+
+    fun resolveMideaUnits(entities: Map<String, EntityState>): List<ResolvedClimateUnit> {
+        val discovered = entities.values
+            .filter { isNonAnwoClimate(it) }
+            .sortedBy { it.entityId }
+
+        val assignedBySlot = mutableMapOf<Int, Pair<EntityState, String>>()
+        val claimedIds = mutableSetOf<String>()
+
+        // Pass 1: exact fallback match or token match
+        CLIMATE_SLOTS.forEachIndexed { idx, slot ->
+            val exact = discovered.firstOrNull { ent ->
+                ent.entityId !in claimedIds && ent.entityId == slot.fallbackEntityId
+            }
+            if (exact != null) {
+                claimedIds.add(exact.entityId)
+                assignedBySlot[idx] = exact to slot.label
+                return@forEachIndexed
+            }
+
+            val tokenMatch = discovered.firstOrNull { ent ->
+                if (ent.entityId in claimedIds) return@firstOrNull false
+                val haystack = "${ent.entityId} ${ent.attributes["friendly_name"].orEmpty()}".lowercase()
+                slot.tokens.any { token -> haystack.contains(token) }
+            }
+            if (tokenMatch != null) {
+                claimedIds.add(tokenMatch.entityId)
+                assignedBySlot[idx] = tokenMatch to slot.label
+            }
+        }
+
+        // Pass 2: assign remaining unclaimed climate.* entities into remaining slots
+        val remaining = discovered.filter { it.entityId !in claimedIds }
+        var remIdx = 0
+        CLIMATE_SLOTS.forEachIndexed { idx, slot ->
+            if (idx !in assignedBySlot && remIdx < remaining.size) {
+                val ent = remaining[remIdx++]
+                claimedIds.add(ent.entityId)
+                val cleanedLabel = cleanClimateLabel(ent.attributes["friendly_name"], slot.label)
+                assignedBySlot[idx] = ent to cleanedLabel
+            }
+        }
+
+        // Pass 3: build resolved unit descriptors
+        return CLIMATE_SLOTS.mapIndexed { idx, slot ->
+            val assigned = assignedBySlot[idx]
+            val ent = assigned?.first
+            val rawState = ent?.state?.lowercase().orEmpty()
+            val exists = ent != null && rawState.isNotBlank() && rawState != "unavailable" && rawState != "unknown"
+            val mode = if (ent != null && rawState.isNotBlank()) rawState else "off"
+            val isOn = exists && mode != "off"
+            val currentTemp = ent?.attributes?.get("current_temperature")?.toDoubleOrNull()
+            val targetTemp = ent?.attributes?.get("temperature")?.toDoubleOrNull()
+            val minTemp = ent?.attributes?.get("min_temp")?.toDoubleOrNull() ?: 16.0
+            val maxTemp = ent?.attributes?.get("max_temp")?.toDoubleOrNull() ?: 30.0
+            val rawStep = ent?.attributes?.get("target_temp_step")?.toDoubleOrNull() ?: 0.5
+            val step = if (rawStep > 0.0) rawStep else 0.5
+            val fanMode = ent?.attributes?.get("fan_mode")?.lowercase()?.takeIf { it.isNotBlank() } ?: "auto"
+
+            ResolvedClimateUnit(
+                key = slot.key,
+                entityId = ent?.entityId ?: slot.fallbackEntityId,
+                label = assigned?.second ?: slot.label,
+                exists = exists,
+                mode = mode,
+                isOn = isOn,
+                currentTemp = currentTemp,
+                targetTemp = targetTemp,
+                minTemp = minTemp,
+                maxTemp = maxTemp,
+                step = step,
+                fanMode = fanMode,
+            )
+        }
+    }
+
+    private fun cleanClimateLabel(friendlyName: String?, fallbackLabel: String): String {
+        if (friendlyName.isNullOrBlank()) return fallbackLabel
+        val cleaned = friendlyName
+            .trim()
+            .replace(Regex("^(?:aire\\s+acondicionado|aire|midea|ac|clima|dormitorio|dorm\\.?)\\s*[:·-]?\\s*", RegexOption.IGNORE_CASE), "")
+            .trim()
+        return cleaned.ifEmpty { fallbackLabel }
     }
 }
