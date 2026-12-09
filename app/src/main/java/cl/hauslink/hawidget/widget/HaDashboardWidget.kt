@@ -13,13 +13,14 @@ import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
 import androidx.glance.Image
 import androidx.glance.ImageProvider
+import androidx.glance.LocalContext
 import androidx.glance.LocalSize
 import androidx.glance.action.actionParametersOf
-import androidx.glance.action.actionStartActivity
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.SizeMode
 import androidx.glance.appwidget.action.actionRunCallback
+import androidx.glance.appwidget.action.actionStartActivity
 import androidx.glance.appwidget.cornerRadius
 import androidx.glance.appwidget.provideContent
 import androidx.glance.background
@@ -43,11 +44,10 @@ import androidx.glance.unit.ColorProvider
 import cl.hauslink.hawidget.R
 import cl.hauslink.hawidget.data.EntityState
 import cl.hauslink.hawidget.data.HaEntitiesConfig
-import cl.hauslink.hawidget.data.LightEntityConfig
 import cl.hauslink.hawidget.data.ResolvedClimateUnit
 import cl.hauslink.hawidget.data.WidgetStateSnapshot
 import cl.hauslink.hawidget.data.WidgetStateStore
-import cl.hauslink.hawidget.ui.MainActivity
+import cl.hauslink.hawidget.ui.CamerasActivity
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -174,6 +174,7 @@ private fun BraunDashboardContent(snapshot: WidgetStateSnapshot) {
 
 @Composable
 private fun TopStatusBar(snapshot: WidgetStateSnapshot) {
+    val context = LocalContext.current
     val dotColor = if (snapshot.isConnected) {
         BraunWidgetColors.Green
     } else {
@@ -215,7 +216,7 @@ private fun TopStatusBar(snapshot: WidgetStateSnapshot) {
             modifier = GlanceModifier
                 .background(BraunWidgetColors.AccentDark)
                 .cornerRadius(8.dp)
-                .clickable(actionStartActivity<MainActivity>())
+                .clickable(actionStartActivity(CamerasActivity.createLaunchIntent(context)))
                 .padding(horizontal = 9.dp, vertical = 5.dp),
             contentAlignment = Alignment.Center,
         ) {
@@ -1040,11 +1041,11 @@ private fun ControlHogarCard(
     gateSwitch: EntityState?,
     modifier: GlanceModifier = GlanceModifier,
 ) {
-    val lights = HaEntitiesConfig.LIGHTS
-    val activeLightsCount = lights.count {
-        entities[it.entityId]?.state.equals("on", ignoreCase = true)
+    val lightIds = HaEntitiesConfig.LIGHT_ENTITY_IDS
+    val activeLightsCount = lightIds.count {
+        entities[it]?.state.equals("on", ignoreCase = true)
     }
-    val lightRows = lights.chunked(2)
+    val lightRows = lightIds.chunked(2)
 
     val gateRaw = gateSensor?.state?.lowercase().orEmpty()
     val gateSwitchRaw = gateSwitch?.state?.lowercase().orEmpty()
@@ -1090,7 +1091,7 @@ private fun ControlHogarCard(
             )
             Spacer(GlanceModifier.width(6.dp))
             Text(
-                text = "$activeLightsCount/${lights.size}",
+                text = "$activeLightsCount/${lightIds.size}",
                 style = TextStyle(
                     color = BraunWidgetColors.TextSecondary,
                     fontSize = 10.sp,
@@ -1140,8 +1141,9 @@ private fun ControlHogarCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     LightTileButton(
-                        config = pair[0],
-                        isOn = entities[pair[0].entityId]?.state.equals("on", ignoreCase = true),
+                        entityId = pair[0],
+                        label = HaEntitiesConfig.resolveLightLabel(pair[0], entities[pair[0]]),
+                        isOn = entities[pair[0]]?.state.equals("on", ignoreCase = true),
                         modifier = GlanceModifier
                             .defaultWeight()
                             .fillMaxHeight(),
@@ -1149,8 +1151,9 @@ private fun ControlHogarCard(
                     Spacer(GlanceModifier.width(6.dp))
                     if (pair.size > 1) {
                         LightTileButton(
-                            config = pair[1],
-                            isOn = entities[pair[1].entityId]?.state.equals("on", ignoreCase = true),
+                            entityId = pair[1],
+                            label = HaEntitiesConfig.resolveLightLabel(pair[1], entities[pair[1]]),
+                            isOn = entities[pair[1]]?.state.equals("on", ignoreCase = true),
                             modifier = GlanceModifier
                                 .defaultWeight()
                                 .fillMaxHeight(),
@@ -1203,13 +1206,15 @@ private fun ControlHogarCard(
 
 @Composable
 private fun LightTileButton(
-    config: LightEntityConfig,
+    entityId: String,
+    label: String,
     isOn: Boolean,
     modifier: GlanceModifier = GlanceModifier,
 ) {
     val bgColor = if (isOn) BraunWidgetColors.LightOnBg else BraunWidgetColors.Inset
     val fgColor = if (isOn) BraunWidgetColors.LightOnText else BraunWidgetColors.TextSecondary
     val dotColor = if (isOn) BraunWidgetColors.LightOnText else BraunWidgetColors.Divider
+    val fontSize = if (label.length > 16) 10.sp else 11.sp
 
     Row(
         modifier = modifier
@@ -1217,10 +1222,10 @@ private fun LightTileButton(
             .cornerRadius(10.dp)
             .clickable(
                 actionRunCallback<ToggleLightAction>(
-                    actionParametersOf(HaWidgetActionKeys.ENTITY_ID to config.entityId),
+                    actionParametersOf(HaWidgetActionKeys.ENTITY_ID to entityId),
                 ),
             )
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(horizontal = 6.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -1230,16 +1235,16 @@ private fun LightTileButton(
                 .background(dotColor)
                 .cornerRadius(4.dp),
         ) {}
-        Spacer(GlanceModifier.width(6.dp))
+        Spacer(GlanceModifier.width(5.dp))
         Text(
-            text = config.label,
+            text = label,
             style = TextStyle(
                 color = fgColor,
-                fontSize = 11.sp,
+                fontSize = fontSize,
                 fontWeight = if (isOn) FontWeight.Bold else FontWeight.Medium,
                 textAlign = TextAlign.Center,
             ),
-            maxLines = 1,
+            maxLines = 2,
         )
     }
 }

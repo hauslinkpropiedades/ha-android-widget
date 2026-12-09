@@ -88,10 +88,9 @@ class TurnOffAllLightsAction : ActionCallback {
     ) {
         val appContext = context.applicationContext
         val snapshot = WidgetStateStore(appContext).getSnapshot()
-        val onIds = HaEntitiesConfig.LIGHTS
-            .map { it.entityId }
+        val onIds = HaEntitiesConfig.LIGHT_ENTITY_IDS
             .filter { id -> snapshot.entities[id]?.state.equals("on", ignoreCase = true) }
-        val targetIds = onIds.ifEmpty { HaEntitiesConfig.LIGHTS.map { it.entityId } }
+        val targetIds = onIds.ifEmpty { HaEntitiesConfig.LIGHT_ENTITY_IDS }
 
         val client = HaApiClient(SettingsStore(appContext))
         val lightIds = targetIds.filter { it.startsWith("light.") }

@@ -1,8 +1,19 @@
 package cl.hauslink.hawidget.data
 
-data class LightEntityConfig(
-    val entityId: String,
-    val label: String,
+data class CameraPtzConfig(
+    val up: String,
+    val down: String,
+    val left: String,
+    val right: String,
+)
+
+data class CameraEntityConfig(
+    val id: String,
+    val thumbId: String,
+    val sdId: String,
+    val hdId: String,
+    val name: String,
+    val ptz: CameraPtzConfig? = null,
 )
 
 data class ClimateSlotConfig(
@@ -75,22 +86,60 @@ object HaEntitiesConfig {
     const val CURRENT_ALERT_THRESHOLD = "input_number.umbral_exceso_amperes"
     const val DEFAULT_CURRENT_ALERT_AMPS = 34.0
 
-    val LIGHTS = listOf(
-        LightEntityConfig(
-            entityId = "switch.luces_estacionamiento_luces_estacionamiento",
-            label = "Estacionamiento",
+    val LIGHT_ENTITY_IDS: List<String> = listOf(
+        "switch.luces_estacionamiento_luces_estacionamiento",
+        "switch.luces_frontis_y_living_luz_frontis_1",
+        "switch.luces_frontis_y_living_luz_frontis_2",
+        "switch.luces_frontis_y_living_luz_living",
+    )
+
+    val CAMERAS: List<CameraEntityConfig> = listOf(
+        CameraEntityConfig(
+            id = "camera.cocina_camara_cocina",
+            thumbId = "camera.cocina_camara_cocina",
+            sdId = "camera.cocina_camara_cocina",
+            hdId = "camera.cocina_hd",
+            name = "Cocina",
+            ptz = CameraPtzConfig(
+                up = "button.cocina_camara_cocina_ptz_arriba",
+                down = "button.cocina_camara_cocina_ptz_abajo",
+                left = "button.cocina_camara_cocina_ptz_izquierda",
+                right = "button.cocina_camara_cocina_ptz_derecha",
+            ),
         ),
-        LightEntityConfig(
-            entityId = "switch.luces_frontis_y_living_luz_frontis_1",
-            label = "Frontis 1",
+        CameraEntityConfig(
+            id = "camera.pasillo_camara_pasillo",
+            thumbId = "camera.pasillo_camara_pasillo",
+            sdId = "camera.pasillo_camara_pasillo",
+            hdId = "camera.pasillo_hd",
+            name = "Pasillo",
+            ptz = CameraPtzConfig(
+                up = "button.pasillo_camara_pasillo_ptz_arriba",
+                down = "button.pasillo_camara_pasillo_ptz_abajo",
+                left = "button.pasillo_camara_pasillo_ptz_izquierda",
+                right = "button.pasillo_camara_pasillo_ptz_derecha",
+            ),
         ),
-        LightEntityConfig(
-            entityId = "switch.luces_frontis_y_living_luz_frontis_2",
-            label = "Frontis 2",
+        CameraEntityConfig(
+            id = "camera.exterior_atras_y_estacionamiento",
+            thumbId = "camera.exterior_atras_y_estacionamiento",
+            sdId = "camera.exterior_atras_y_estacionamiento",
+            hdId = "camera.exterior_ch1_hd",
+            name = "Atrás / Estac.",
+            ptz = CameraPtzConfig(
+                up = "button.exterior_atras_y_estacionamiento_ptz_arriba",
+                down = "button.exterior_atras_y_estacionamiento_ptz_abajo",
+                left = "button.exterior_atras_y_estacionamiento_ptz_izquierda",
+                right = "button.exterior_atras_y_estacionamiento_ptz_derecha",
+            ),
         ),
-        LightEntityConfig(
-            entityId = "switch.luces_frontis_y_living_luz_living",
-            label = "Living",
+        CameraEntityConfig(
+            id = "camera.exterior_estacionamiento_ch2",
+            thumbId = "camera.exterior_estacionamiento_ch2",
+            sdId = "camera.exterior_estacionamiento_ch2_sd",
+            hdId = "camera.exterior_estacionamiento_ch2",
+            name = "Estacionamiento",
+            ptz = null,
         ),
     )
 
@@ -103,7 +152,15 @@ object HaEntitiesConfig {
         add(POWER_VOLTAGE)
         add(POWER_CURRENT)
         add(CURRENT_ALERT_THRESHOLD)
-        LIGHTS.forEach { add(it.entityId) }
+        LIGHT_ENTITY_IDS.forEach { add(it) }
+    }
+
+    fun resolveLightLabel(entityId: String, entity: EntityState?): String {
+        val friendlyName = entity?.attributes?.get("friendly_name")?.trim()
+        if (!friendlyName.isNullOrEmpty()) {
+            return friendlyName
+        }
+        return entityId.substringAfter('.', entityId)
     }
 
     fun isNonAnwoClimate(entity: EntityState): Boolean {
