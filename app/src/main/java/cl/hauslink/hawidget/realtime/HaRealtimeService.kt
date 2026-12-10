@@ -7,9 +7,12 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -28,6 +31,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -49,6 +55,13 @@ import okhttp3.WebSocketListener
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+
+data class RealtimeStatus(
+    val state: String = "Detenido",
+    val channel: String? = null,
+    val detail: String? = null,
+    val lastEventAtMs: Long = 0L,
+)
 
 class HaRealtimeService : Service() {
 
@@ -170,6 +183,12 @@ class HaRealtimeService : Service() {
         runCatching { activeWebSocket?.close(1000, "Service destroyed") }
         activeWebSocket = null
         serviceScope.cancel()
+        if (_statusFlow.value.state != "Error") {
+            _statusFlow.value = RealtimeStatus(
+                state = "Detenido",
+                detail = "Pantalla apagada o servicio detenido",
+            )
+        }
         super.onDestroy()
     }
 
@@ -231,6 +250,10 @@ class HaRealtimeService : Service() {
 
             val token = settings.haToken.trim()
             if (token.isEmpty()) {
+                _statusFlow.value = RealtimeStatus(
+                    state = "Detenido",
+                    detail = "Falta token de Home Assistant",
+                )
                 shutdownAndStop()
                 return@launch
             }
@@ -240,6 +263,10 @@ class HaRealtimeService : Service() {
                 externalUrl = settings.haExternalUrl,
             )
             if (candidates.isEmpty()) {
+                _statusFlow.value = RealtimeStatus(
+                    state = "Detenido",
+                    detail = "Sin URL local ni externa configurada",
+                )
                 shutdownAndStop()
                 return@launch
             }
@@ -271,6 +298,11 @@ class HaRealtimeService : Service() {
         isAuthenticated = false
         pendingGetStatesId = -1
         activeChannel = candidate.channel
+        _statusFlow.value = RealtimeStatus(
+            state = "Conectando...",
+            channel = candidate.channel,
+            detail = candidate.wsUrl,
+        )
         runCatching { activeWebSocket?.close(1000, "Switching endpoint") }
         activeWebSocket = null
 
@@ -344,6 +376,11 @@ class HaRealtimeService : Service() {
         token: String,
     ) {
         if (isShuttingDown || reconnectJob?.isActive == true) return
+        _statusFlow.value = RealtimeStatus(
+            state = "Reconectando...",
+            channel = activeChannel,
+            detail = "Reintentando conexión WebSocket",
+        )
         val delayMs = BACKOFF_DELAYS_MS[backoffIndex.coerceAtMost(BACKOFF_DELAYS_MS.lastIndex)]
         if (backoffIndex < BACKOFF_DELAYS_MS.lastIndex) {
             backoffIndex += 1
@@ -381,12 +418,23 @@ class HaRealtimeService : Service() {
             "auth_ok" -> {
                 isAuthenticated = true
                 backoffIndex = 0
+                _statusFlow.value = RealtimeStatus(
+                    state = "Conectado",
+                    channel = channel,
+                    detail = "Escuchando eventos en vivo",
+                    lastEventAtMs = System.currentTimeMillis(),
+                )
                 sendGetStates(webSocket)
                 sendSubscribeStateChanged(webSocket)
             }
 
             "auth_invalid" -> {
                 val msg = obj["message"]?.jsonPrimitive?.content ?: "Token inválido de Home Assistant."
+                _statusFlow.value = RealtimeStatus(
+                    state = "Error",
+                    channel = channel,
+                    detail = msg,
+                )
                 serviceScope.launch {
                     widgetStateStore.saveError(msg)
                     runCatching { HaDashboardWidget().updateAll(applicationContext) }
@@ -407,6 +455,11 @@ class HaRealtimeService : Service() {
                         widgetStateStore.saveSuccess(
                             entities = filtered,
                             connectionType = channel,
+                        )
+                        _statusFlow.value = _statusFlow.value.copy(
+                            state = "Conectado",
+                            channel = channel,
+                            lastEventAtMs = System.currentTimeMillis(),
                         )
                         runCatching { HaDashboardWidget().updateAll(applicationContext) }
                     }
@@ -474,6 +527,11 @@ class HaRealtimeService : Service() {
                         widgetStateStore.mergeSuccess(
                             updates = batch,
                             connectionType = channel,
+                        )
+                        _statusFlow.value = _statusFlow.value.copy(
+                            state = "Conectado",
+                            channel = channel,
+                            lastEventAtMs = System.currentTimeMillis(),
                         )
                         runCatching { HaDashboardWidget().updateAll(applicationContext) }
                         val hasMore = updatesMutex.withLock { pendingUpdates.isNotEmpty() }
@@ -551,6 +609,12 @@ class HaRealtimeService : Service() {
         throttleJob?.cancel()
         runCatching { activeWebSocket?.close(1000, "Screen off") }
         activeWebSocket = null
+        if (_statusFlow.value.state != "Error") {
+            _statusFlow.value = RealtimeStatus(
+                state = "Detenido",
+                detail = "Pantalla apagada o servicio detenido",
+            )
+        }
         runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
         stopSelf()
     }
@@ -580,6 +644,26 @@ class HaRealtimeService : Service() {
 
         private val BACKOFF_DELAYS_MS = longArrayOf(2000L, 5000L, 10000L)
 
+        private val _statusFlow = MutableStateFlow(RealtimeStatus())
+        val statusFlow: StateFlow<RealtimeStatus> = _statusFlow.asStateFlow()
+
+        fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+            val powerManager = context.applicationContext.getSystemService(PowerManager::class.java)
+                ?: return false
+            return powerManager.isIgnoringBatteryOptimizations(context.packageName)
+        }
+
+        fun createBatteryOptimizationIntent(context: Context): Intent {
+            return Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:${context.packageName}"),
+            )
+        }
+
+        fun createBatterySettingsFallbackIntent(): Intent {
+            return Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+        }
+
         fun startIfUnlocked(context: Context, forceSync: Boolean = true) {
             startInternal(
                 context = context,
@@ -607,8 +691,12 @@ class HaRealtimeService : Service() {
             }
             try {
                 ContextCompat.startForegroundService(appContext, intent)
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 // Fallback when Android 12+/14+/15+ blocks background FGS start
+                _statusFlow.value = RealtimeStatus(
+                    state = "Bloqueado en segundo plano",
+                    detail = "Activa Batería sin restricciones para iniciar al desbloquear (${e.javaClass.simpleName})",
+                )
                 HaSyncWorker.triggerNow(appContext)
             }
         }

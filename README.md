@@ -29,24 +29,24 @@ app/src/main/java/cl/hauslink/hawidget/
 │   └── ScreenStateReceiver.kt    # BroadcastReceivers for USER_PRESENT / SCREEN_OFF & BootCompletedReceiver
 ├── ui/
 │   ├── MainActivity.kt           # Fullscreen Dashboard WebView + OTA banner + settings FAB
-│   ├── SettingsActivity.kt       # Compose settings form, HA connection test, manual OTA section
+│   ├── SettingsActivity.kt       # Compose settings, HA test, WebSocket/battery & OTA section
 │   └── CamerasActivity.kt        # Native 2x2 camera snapshot grid + HD/SD stream + PTZ pad
 ├── widget/
-│   ├── HaDashboardWidget.kt      # Braun Glance widget (v0.2.1 layout)
+│   ├── HaDashboardWidget.kt      # Braun Glance widget (lights + 5 ambient temps + Portón)
 │   ├── HaDashboardWidgetReceiver.kt
 │   └── HaWidgetActions.kt        # Glance ActionCallbacks (lights, gate, climate, refresh)
 └── worker/
     └── HaSyncWorker.kt           # Periodic 15m + on-demand REST fallback sync
 ```
 
-## Widget Layout (`v0.2.1` Design)
+## Widget Layout
 
 1. **Top Status Bar**: Connection status dot (`Local` / `Externa` / `Sin conexión`), last sync timestamp (`HH:mm`), `Cámaras` button (opens `CamerasActivity`), and manual `Refrescar` button.
 2. **Row 1**:
    - **Weather (`weather.casa`)**: Vector weather icon, temperature (°C), Spanish condition label, humidity & wind speed.
    - **Monitor DIN**: Watts (`W`), Amperes (`A`, `mA` auto-converted), Volts (`V`), and status badge (`Normal`, `Alto`, `Sobrecarga`, `Alerta`, `Offline`).
 3. **Row 2 (`CLIMA · MIDEA`)**: Master (`Todos`) + 5 zones (`Kito`, `Living`, `Matrim`, `Ángeles`, `Pasillo`), target & ambient temps, `−`/`+` step buttons, mode toggles (`Frío`, `Calor`, `Auto`, `ON`/`OFF`), and fan speed row when widget height permits.
-4. **Row 3 (`CONTROL HOGAR`)**: Active lights counter + `Apagar` button, 2×2 light grid (`luces estacionamiento`, `frontis`, `focos`, `colgante`), and full-width `Portón` control button.
+4. **Row 3 (`CONTROL HOGAR`)**: Active lights counter + `Apagar` button, 2×2 light grid (`luces estacionamiento`, `frontis`, `focos`, `colgante`), 5 compact Tuya ambient temperature chips (`Living`, `Cocina`, `Matrim`, `Ángeles`, `Kito`), and full-width `Portón` control button.
 
 ## Tracked Home Assistant Entities
 
@@ -58,6 +58,7 @@ app/src/main/java/cl/hauslink/hawidget/
   - `input_number.umbral_exceso_amperes` (default `34.0` A)
 - **Midea Climate (non-ANWO)**: `climate.150633096362223_climate` (Kito), `climate.150633096351422_climate` (Living), `climate.150633096351388_climate` (Matrim), `climate.150633096351406_climate` (Ángeles), `climate.151732607976063_climate` (Pasillo)
 - **Lights**: `switch.luces_estacionamiento_luces_estacionamiento`, `switch.luces_frontis_y_living_luz_frontis_1`, `switch.luces_frontis_y_living_luz_frontis_2`, `switch.luces_frontis_y_living_luz_living`
+- **Ambient Temperature Sensors (5 Tuya)**: `sensor.tuya_living_temperature`, `sensor.tuya_cocina_temperature`, `sensor.tuya_matrimonial_temperature`, `sensor.tuya_angeles_temperature`, `sensor.tuya_kito_temperature`
 - **Gate**: `binary_sensor.porton_parcela_estado_porton_parcela`, `switch.porton_parcela_porton_parcela`
 - **Cameras**: `camera.cocina_camara_cocina`, `camera.pasillo_camara_pasillo`, `camera.exterior_atras_y_estacionamiento`, `camera.exterior_estacionamiento_ch2`
 
@@ -73,6 +74,7 @@ app/src/main/java/cl/hauslink/hawidget/
 
 - `ScreenStateReceiver` listens for `ACTION_USER_PRESENT` (starts `HaRealtimeService` and triggers an immediate `get_states`) and `ACTION_SCREEN_OFF` (closes WebSocket and stops the service).
 - `HaRealtimeService` connects to `/api/websocket` (`ws://` local with fallback to `wss://` external), authenticates, fetches initial state (`get_states` debounced), subscribes to `state_changed` filtered to `REALTIME_ENTITY_IDS`, applies a `2.5s` throttle before updating Glance, and reconnects with `2s`/`5s`/`10s` backoff while unlocked.
+- `SettingsActivity` exposes live WebSocket status diagnostics (`HaRealtimeService.statusFlow`), a 1-tap `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` prompt (required on Android 12–15 so background FGS start on screen unlock is not blocked), and manual reconnection.
 - `HaSyncWorker` (15-minute periodic WorkManager job) and the widget `Refrescar` button provide fallback synchronization.
 
 ## Local Build (Windows)

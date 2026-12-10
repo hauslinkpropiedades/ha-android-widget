@@ -1,5 +1,6 @@
 package cl.hauslink.hawidget.ui
 
+import android.content.ActivityNotFoundException
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -36,6 +37,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,9 +61,14 @@ import cl.hauslink.hawidget.data.UpdateCheckResult
 import cl.hauslink.hawidget.data.UpdateManager
 import cl.hauslink.hawidget.data.UpdateReleaseInfo
 import cl.hauslink.hawidget.realtime.HaRealtimeService
+import cl.hauslink.hawidget.realtime.RealtimeStatus
+import cl.hauslink.hawidget.realtime.ScreenStateReceiver
 import cl.hauslink.hawidget.worker.HaSyncWorker
 import kotlinx.coroutines.launch
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private val BraunBackground = Color(0xFFE8E6E1)
 private val BraunSurface = Color(0xFFF4F3EF)
@@ -142,6 +149,22 @@ private fun SettingsScreen(
     var testState by remember { mutableStateOf<ConnectionTestState>(ConnectionTestState.Idle) }
     var otaState by remember { mutableStateOf<OtaUiState>(OtaUiState.Idle) }
     var pendingInstallFile by remember { mutableStateOf<File?>(null) }
+
+    val realtimeStatus by HaRealtimeService.statusFlow.collectAsState()
+    var isBatteryUnrestricted by remember {
+        mutableStateOf(HaRealtimeService.isIgnoringBatteryOptimizations(context))
+    }
+    var hasActiveWidgets by remember {
+        mutableStateOf(ScreenStateReceiver.hasActiveWidgets(context))
+    }
+
+    val batteryOptimizationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        isBatteryUnrestricted = HaRealtimeService.isIgnoringBatteryOptimizations(context)
+        hasActiveWidgets = ScreenStateReceiver.hasActiveWidgets(context)
+        HaRealtimeService.restartIfUnlocked(context)
+    }
 
     val unknownSourcesLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -407,12 +430,146 @@ private fun SettingsScreen(
 
         Spacer(modifier = Modifier.height(6.dp))
 
+        RealtimeStatusSection(
+            status = realtimeStatus,
+            isBatteryUnrestricted = isBatteryUnrestricted,
+            hasActiveWidgets = hasActiveWidgets,
+            onRequestBatteryUnrestricted = {
+                try {
+                    batteryOptimizationLauncher.launch(
+                        HaRealtimeService.createBatteryOptimizationIntent(context)
+                    )
+                } catch (_: ActivityNotFoundException) {
+                    runCatching {
+                        batteryOptimizationLauncher.launch(
+                            HaRealtimeService.createBatterySettingsFallbackIntent()
+                        )
+                    }
+                }
+            },
+            onReconnectClick = {
+                isBatteryUnrestricted = HaRealtimeService.isIgnoringBatteryOptimizations(context)
+                hasActiveWidgets = ScreenStateReceiver.hasActiveWidgets(context)
+                HaRealtimeService.restartIfUnlocked(context)
+            },
+        )
+
         OtaUpdateSection(
             otaState = otaState,
             onCheckClick = { runOtaCheck() },
             onDownloadInstallClick = { release -> startOtaDownload(release) },
             onInstallExistingClick = { release, file -> triggerInstallOrPermission(release, file) },
         )
+    }
+}
+
+@Composable
+private fun RealtimeStatusSection(
+    status: RealtimeStatus,
+    isBatteryUnrestricted: Boolean,
+    hasActiveWidgets: Boolean,
+    onRequestBatteryUnrestricted: () -> Unit,
+    onReconnectClick: () -> Unit,
+) {
+    val accentColor = when (status.state) {
+        "Conectado" -> BraunSuccess
+        "Error" -> BraunError
+        "Conectando...", "Reconectando...", "Bloqueado en segundo plano" -> BraunOrange
+        else -> BraunMuted
+    }
+    val timeLabel = if (status.lastEventAtMs > 0L) {
+        SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(status.lastEventAtMs))
+    } else {
+        null
+    }
+    val statusText = buildString {
+        append("Estado: ${status.state}")
+        if (!status.channel.isNullOrBlank()) {
+            append(" (${status.channel})")
+        }
+        if (timeLabel != null) {
+            append(" · último dato $timeLabel")
+        }
+        if (!status.detail.isNullOrBlank()) {
+            append("\n${status.detail}")
+        }
+    }
+
+    Surface(
+        color = BraunSurface,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, BraunBorder),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = "TIEMPO REAL (WEBSOCKET)",
+                color = BraunMuted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 1.4.sp,
+            )
+            StatusBanner(
+                text = statusText,
+                accentColor = accentColor,
+            )
+            if (!hasActiveWidgets) {
+                Text(
+                    text = "Agrega el widget a la pantalla de inicio para activar el servicio en tiempo real.",
+                    color = BraunMuted,
+                    fontSize = 12.sp,
+                )
+            }
+            Text(
+                text = if (isBatteryUnrestricted) {
+                    "Batería: Sin restricciones (WebSocket habilitado al desbloquear)"
+                } else {
+                    "Batería: Optimizada (Android 12+ puede bloquear el WebSocket al desbloquear)"
+                },
+                color = if (isBatteryUnrestricted) BraunSuccess else BraunOrange,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            if (!isBatteryUnrestricted) {
+                Button(
+                    onClick = onRequestBatteryUnrestricted,
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = BraunOrange,
+                        contentColor = Color.White,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(46.dp),
+                ) {
+                    Text(
+                        text = "Activar batería sin restricciones",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+            OutlinedButton(
+                onClick = onReconnectClick,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, BraunInk),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = BraunSurface,
+                    contentColor = BraunInk,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp),
+            ) {
+                Text(
+                    text = "Reconectar WebSocket ahora",
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+        }
     }
 }
 
