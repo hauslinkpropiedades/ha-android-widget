@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -98,6 +99,8 @@ class HaRealtimeService : Service() {
     @Volatile
     private var backoffIndex: Int = 0
 
+    private val lastGetStatesSentAtMs = AtomicLong(0L)
+
     private var connectJob: Job? = null
     private var reconnectJob: Job? = null
     private var throttleJob: Job? = null
@@ -123,9 +126,24 @@ class HaRealtimeService : Service() {
         }
 
         isShuttingDown = false
+        val action = intent?.action
         val ws = activeWebSocket
+
+        if (action == ACTION_RESTART) {
+            connectionGeneration.incrementAndGet()
+            connectJob?.cancel()
+            reconnectJob?.cancel()
+            isAuthenticated = false
+            pendingGetStatesId = -1
+            runCatching { ws?.close(1000, "Restarting with updated settings") }
+            activeWebSocket = null
+            backoffIndex = 0
+            connectFromStart()
+            return START_NOT_STICKY
+        }
+
         if (ws != null && isAuthenticated) {
-            if (intent?.action == ACTION_START_AND_SYNC) {
+            if (action == ACTION_START_AND_SYNC) {
                 sendGetStates(ws)
             }
             return START_NOT_STICKY
@@ -410,6 +428,11 @@ class HaRealtimeService : Service() {
     }
 
     private fun sendGetStates(webSocket: WebSocket) {
+        val now = SystemClock.elapsedRealtime()
+        val prev = lastGetStatesSentAtMs.get()
+        if (now - prev < GET_STATES_DEBOUNCE_MS) return
+        if (!lastGetStatesSentAtMs.compareAndSet(prev, now)) return
+
         val id = messageIdCounter.getAndIncrement()
         pendingGetStatesId = id
         val payload = buildJsonObject {
@@ -544,6 +567,7 @@ class HaRealtimeService : Service() {
 
         private const val ACTION_START = "cl.hauslink.hawidget.action.REALTIME_START"
         private const val ACTION_START_AND_SYNC = "cl.hauslink.hawidget.action.REALTIME_START_AND_SYNC"
+        private const val ACTION_RESTART = "cl.hauslink.hawidget.action.REALTIME_RESTART"
         private const val ACTION_STOP = "cl.hauslink.hawidget.action.REALTIME_STOP"
 
         private const val LOCAL_CONNECT_TIMEOUT_MS = 2500L
@@ -552,10 +576,25 @@ class HaRealtimeService : Service() {
         private const val EXTERNAL_WRITE_TIMEOUT_MS = 10000L
         private const val PING_INTERVAL_SECONDS = 25L
         private const val THROTTLE_WINDOW_MS = 2500L
+        private const val GET_STATES_DEBOUNCE_MS = 1000L
 
         private val BACKOFF_DELAYS_MS = longArrayOf(2000L, 5000L, 10000L)
 
         fun startIfUnlocked(context: Context, forceSync: Boolean = true) {
+            startInternal(
+                context = context,
+                action = if (forceSync) ACTION_START_AND_SYNC else ACTION_START,
+            )
+        }
+
+        fun restartIfUnlocked(context: Context) {
+            startInternal(
+                context = context,
+                action = ACTION_RESTART,
+            )
+        }
+
+        private fun startInternal(context: Context, action: String) {
             val appContext = context.applicationContext
             if (!ScreenStateReceiver.isScreenUnlocked(appContext) ||
                 !ScreenStateReceiver.hasActiveWidgets(appContext)
@@ -564,7 +603,7 @@ class HaRealtimeService : Service() {
             }
 
             val intent = Intent(appContext, HaRealtimeService::class.java).apply {
-                action = if (forceSync) ACTION_START_AND_SYNC else ACTION_START
+                this.action = action
             }
             try {
                 ContextCompat.startForegroundService(appContext, intent)

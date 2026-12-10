@@ -54,10 +54,11 @@ import androidx.compose.ui.unit.sp
 import cl.hauslink.hawidget.BuildConfig
 import cl.hauslink.hawidget.data.AppSettings
 import cl.hauslink.hawidget.data.HaApiClient
-import cl.hauslink.hawidget.data.OtaCheckResult
-import cl.hauslink.hawidget.data.OtaReleaseInfo
-import cl.hauslink.hawidget.data.OtaUpdater
 import cl.hauslink.hawidget.data.SettingsStore
+import cl.hauslink.hawidget.data.UpdateCheckResult
+import cl.hauslink.hawidget.data.UpdateManager
+import cl.hauslink.hawidget.data.UpdateReleaseInfo
+import cl.hauslink.hawidget.realtime.HaRealtimeService
 import cl.hauslink.hawidget.worker.HaSyncWorker
 import kotlinx.coroutines.launch
 import java.io.File
@@ -95,6 +96,7 @@ class SettingsActivity : ComponentActivity() {
                     onSaved = {
                         HaSyncWorker.schedulePeriodic(this)
                         HaSyncWorker.triggerNow(this)
+                        HaRealtimeService.restartIfUnlocked(this)
                         setResult(RESULT_OK)
                         finish()
                     },
@@ -115,9 +117,9 @@ private sealed interface OtaUiState {
     data object Idle : OtaUiState
     data object Checking : OtaUiState
     data class UpToDate(val versionName: String, val versionCode: Int) : OtaUiState
-    data class UpdateAvailable(val release: OtaReleaseInfo) : OtaUiState
-    data class Downloading(val release: OtaReleaseInfo, val progressPercent: Int) : OtaUiState
-    data class ReadyToInstall(val release: OtaReleaseInfo, val apkFile: File) : OtaUiState
+    data class UpdateAvailable(val release: UpdateReleaseInfo) : OtaUiState
+    data class Downloading(val release: UpdateReleaseInfo, val progressPercent: Int) : OtaUiState
+    data class ReadyToInstall(val release: UpdateReleaseInfo, val apkFile: File) : OtaUiState
     data class Error(val message: String) : OtaUiState
 }
 
@@ -145,9 +147,9 @@ private fun SettingsScreen(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
         val file = pendingInstallFile
-        if (file != null && file.exists() && OtaUpdater.canInstallPackages(context)) {
+        if (file != null && file.exists() && UpdateManager.canInstallPackages(context)) {
             pendingInstallFile = null
-            OtaUpdater.launchApkInstaller(context, file)
+            UpdateManager.launchApkInstaller(context, file)
         }
     }
 
@@ -159,16 +161,16 @@ private fun SettingsScreen(
         dashboardExternalUrl = dashboardExternalUrl,
     )
 
-    fun runOtaCheck(settings: AppSettings) {
+    fun runOtaCheck() {
         if (otaState is OtaUiState.Checking || otaState is OtaUiState.Downloading) return
         otaState = OtaUiState.Checking
         scope.launch {
-            val result = OtaUpdater.checkForUpdate(settings)
+            val result = UpdateManager.checkForUpdate()
             otaState = result.fold(
                 onSuccess = { check ->
                     when (check) {
-                        is OtaCheckResult.UpdateAvailable -> OtaUiState.UpdateAvailable(check.release)
-                        is OtaCheckResult.UpToDate -> OtaUiState.UpToDate(
+                        is UpdateCheckResult.UpdateAvailable -> OtaUiState.UpdateAvailable(check.release)
+                        is UpdateCheckResult.UpToDate -> OtaUiState.UpToDate(
                             versionName = check.latestVersionName,
                             versionCode = check.latestVersionCode,
                         )
@@ -181,25 +183,23 @@ private fun SettingsScreen(
         }
     }
 
-    fun triggerInstallOrPermission(release: OtaReleaseInfo, apkFile: File) {
-        if (OtaUpdater.canInstallPackages(context)) {
-            OtaUpdater.launchApkInstaller(context, apkFile)
+    fun triggerInstallOrPermission(release: UpdateReleaseInfo, apkFile: File) {
+        if (UpdateManager.canInstallPackages(context)) {
+            UpdateManager.launchApkInstaller(context, apkFile)
         } else {
             pendingInstallFile = apkFile
             otaState = OtaUiState.ReadyToInstall(release, apkFile)
-            unknownSourcesLauncher.launch(OtaUpdater.createUnknownSourcesIntent(context))
+            unknownSourcesLauncher.launch(UpdateManager.createUnknownSourcesIntent(context))
         }
     }
 
-    fun startOtaDownload(release: OtaReleaseInfo) {
+    fun startOtaDownload(release: UpdateReleaseInfo) {
         if (otaState is OtaUiState.Downloading) return
-        val snapshot = currentFormSettings()
         otaState = OtaUiState.Downloading(release, 0)
         scope.launch {
-            val downloadResult = OtaUpdater.downloadApk(
+            val downloadResult = UpdateManager.downloadApk(
                 context = context,
                 release = release,
-                settings = snapshot,
                 onProgress = { pct ->
                     otaState = OtaUiState.Downloading(release, pct)
                 },
@@ -223,7 +223,7 @@ private fun SettingsScreen(
         haToken = loaded.haToken
         dashboardLocalUrl = loaded.dashboardLocalUrl
         dashboardExternalUrl = loaded.dashboardExternalUrl
-        runOtaCheck(loaded)
+        runOtaCheck()
     }
 
     Column(
@@ -262,7 +262,7 @@ private fun SettingsScreen(
 
         BraunInputField(
             label = "URL Externa Home Assistant",
-            placeholder = "https://ha.tudominio.cl",
+            placeholder = "https://ha.hauslink.cl",
             value = haExternalUrl,
             onValueChange = { haExternalUrl = it },
             keyboardType = KeyboardType.Uri,
@@ -293,7 +293,7 @@ private fun SettingsScreen(
 
         BraunInputField(
             label = "URL Local Dashboard (ha-tablet-app)",
-            placeholder = "http://192.168.1.x:5173",
+            placeholder = "http://192.168.3.245/local/tablet/index.html",
             value = dashboardLocalUrl,
             onValueChange = { dashboardLocalUrl = it },
             keyboardType = KeyboardType.Uri,
@@ -301,7 +301,7 @@ private fun SettingsScreen(
 
         BraunInputField(
             label = "URL Externa Dashboard (ha-tablet-app)",
-            placeholder = "https://tablet.tudominio.cl",
+            placeholder = "https://ha.hauslink.cl/local/tablet/index.html",
             value = dashboardExternalUrl,
             onValueChange = { dashboardExternalUrl = it },
             keyboardType = KeyboardType.Uri,
@@ -409,7 +409,7 @@ private fun SettingsScreen(
 
         OtaUpdateSection(
             otaState = otaState,
-            onCheckClick = { runOtaCheck(currentFormSettings()) },
+            onCheckClick = { runOtaCheck() },
             onDownloadInstallClick = { release -> startOtaDownload(release) },
             onInstallExistingClick = { release, file -> triggerInstallOrPermission(release, file) },
         )
@@ -420,8 +420,8 @@ private fun SettingsScreen(
 private fun OtaUpdateSection(
     otaState: OtaUiState,
     onCheckClick: () -> Unit,
-    onDownloadInstallClick: (OtaReleaseInfo) -> Unit,
-    onInstallExistingClick: (OtaReleaseInfo, File) -> Unit,
+    onDownloadInstallClick: (UpdateReleaseInfo) -> Unit,
+    onInstallExistingClick: (UpdateReleaseInfo, File) -> Unit,
 ) {
     Surface(
         color = BraunSurface,
@@ -447,7 +447,7 @@ private fun OtaUpdateSection(
                 fontWeight = FontWeight.SemiBold,
             )
             Text(
-                text = "Origen: Home Assistant local (/local/android-widget/version.json)",
+                text = "Origen: GitHub Releases (latest)",
                 color = BraunMuted,
                 fontSize = 12.sp,
             )

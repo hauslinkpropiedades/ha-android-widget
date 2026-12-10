@@ -39,23 +39,25 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           chmod +x gradlew
+          VERSION_CODE=$((10 + ${{ github.run_number }}))
+          VERSION_NAME="0.3.${{ github.run_number }}"
           ./gradlew assembleRelease \
-            -PversionCode=${{ github.run_number }} \
-            -PversionName=1.0.${{ github.run_number }}
+            -PversionCode="$VERSION_CODE" \
+            -PversionName="$VERSION_NAME"
 
       - name: Rename release APK
         run: |
-          cp app/build/outputs/apk/release/app-release.apk "ha-android-widget-v1.0.${{ github.run_number }}.apk"
-          ls -lh "ha-android-widget-v1.0.${{ github.run_number }}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "ha-android-widget-v0.3.${{ github.run_number }}.apk"
+          ls -lh "ha-android-widget-v0.3.${{ github.run_number }}.apk"
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "v1.0.${{ github.run_number }}" \
-            "ha-android-widget-v1.0.${{ github.run_number }}.apk" \
+          gh release create "v0.3.${{ github.run_number }}" \
+            "ha-android-widget-v0.3.${{ github.run_number }}.apk" \
             --target "${{ github.sha }}" \
-            --title "v1.0.${{ github.run_number }}" \
+            --title "v0.3.${{ github.run_number }}" \
             --generate-notes \
             --latest
 

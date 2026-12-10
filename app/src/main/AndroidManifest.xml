@@ -69,6 +69,14 @@
         </receiver>
 
         <receiver
+            android:name=".realtime.ScreenStateReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.USER_PRESENT" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
             android:name=".realtime.BootCompletedReceiver"
             android:exported="true">
             <intent-filter>

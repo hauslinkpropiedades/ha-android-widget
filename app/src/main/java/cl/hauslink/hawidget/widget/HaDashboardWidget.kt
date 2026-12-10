@@ -98,8 +98,8 @@ class HaDashboardWidget : GlanceAppWidget() {
 private fun BraunDashboardContent(snapshot: WidgetStateSnapshot) {
     val widgetSize = LocalSize.current
     val availHeight = (widgetSize.height - 62.dp).coerceAtLeast(320.dp)
-    val row1Height = (availHeight * 0.22f).coerceAtLeast(94.dp)
-    val row2Height = (availHeight * 0.37f).coerceAtLeast(154.dp)
+    val row1Height = (availHeight * 0.21f).coerceAtLeast(90.dp)
+    val row2Height = (availHeight * 0.35f).coerceAtLeast(148.dp)
     val showFanRow = row2Height >= 216.dp
     val isCompactHeight = availHeight < 420.dp
 

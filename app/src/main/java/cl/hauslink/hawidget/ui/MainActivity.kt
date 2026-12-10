@@ -21,6 +21,7 @@ import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -31,10 +32,11 @@ import androidx.lifecycle.lifecycleScope
 import cl.hauslink.hawidget.R
 import cl.hauslink.hawidget.data.AppSettings
 import cl.hauslink.hawidget.data.HaApiClient
-import cl.hauslink.hawidget.data.OtaCheckResult
-import cl.hauslink.hawidget.data.OtaReleaseInfo
-import cl.hauslink.hawidget.data.OtaUpdater
 import cl.hauslink.hawidget.data.SettingsStore
+import cl.hauslink.hawidget.data.UpdateCheckResult
+import cl.hauslink.hawidget.data.UpdateManager
+import cl.hauslink.hawidget.data.UpdateReleaseInfo
+import cl.hauslink.hawidget.realtime.HaRealtimeService
 import cl.hauslink.hawidget.worker.HaSyncWorker
 import kotlinx.coroutines.launch
 import java.io.File
@@ -50,6 +52,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var otaBannerLabel: TextView
     private lateinit var otaBannerAction: Button
     private lateinit var otaBannerClose: TextView
+    private lateinit var otaBannerProgress: ProgressBar
 
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -59,7 +62,7 @@ class MainActivity : ComponentActivity() {
     private var activeExternalUrl: String = ""
     private var fallbackAttempted: Boolean = false
 
-    private var availableRelease: OtaReleaseInfo? = null
+    private var availableRelease: UpdateReleaseInfo? = null
     private var pendingInstallApk: File? = null
     private var isDownloadingOta: Boolean = false
 
@@ -75,9 +78,9 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) {
         val apkFile = pendingInstallApk
-        if (apkFile != null && apkFile.exists() && OtaUpdater.canInstallPackages(this)) {
+        if (apkFile != null && apkFile.exists() && UpdateManager.canInstallPackages(this)) {
             pendingInstallApk = null
-            OtaUpdater.launchApkInstaller(this, apkFile)
+            UpdateManager.launchApkInstaller(this, apkFile)
         }
     }
 
@@ -85,6 +88,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         settingsStore = SettingsStore(applicationContext)
         HaSyncWorker.schedulePeriodic(this)
+        HaRealtimeService.startIfUnlocked(this, forceSync = false)
 
         rootContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#E8E6E1"))
@@ -200,52 +204,61 @@ class MainActivity : ComponentActivity() {
 
     private fun checkOtaSilently() {
         lifecycleScope.launch {
-            val settings = settingsStore.getSettings()
-            currentSettings = settings
-            OtaUpdater.checkForUpdate(settings).onSuccess { result ->
-                if (result is OtaCheckResult.UpdateAvailable) {
+            currentSettings = settingsStore.getSettings()
+            UpdateManager.checkForUpdate().onSuccess { result ->
+                if (result is UpdateCheckResult.UpdateAvailable) {
                     availableRelease = result.release
                     otaBannerLabel.text = "Nueva versión v${result.release.versionName}"
                     otaBannerAction.text = "Descargar e instalar"
                     otaBannerAction.isEnabled = true
+                    otaBannerProgress.visibility = View.GONE
                     otaBannerContainer.visibility = View.VISIBLE
                 }
             }
         }
     }
 
-    private fun downloadAndInstallOta(release: OtaReleaseInfo) {
+    private fun downloadAndInstallOta(release: UpdateReleaseInfo) {
         if (isDownloadingOta) return
         isDownloadingOta = true
         otaBannerAction.isEnabled = false
         otaBannerAction.text = "0%"
         otaBannerLabel.text = "Descargando v${release.versionName}..."
+        otaBannerProgress.isIndeterminate = false
+        otaBannerProgress.progress = 0
+        otaBannerProgress.visibility = View.VISIBLE
 
         lifecycleScope.launch {
-            val settings = settingsStore.getSettings()
-            val result = OtaUpdater.downloadApk(
+            val result = UpdateManager.downloadApk(
                 context = applicationContext,
                 release = release,
-                settings = settings,
                 onProgress = { pct ->
-                    otaBannerAction.text = if (pct >= 0) "$pct%" else "..."
+                    if (pct >= 0) {
+                        otaBannerProgress.isIndeterminate = false
+                        otaBannerProgress.progress = pct
+                        otaBannerAction.text = "$pct%"
+                    } else {
+                        otaBannerProgress.isIndeterminate = true
+                        otaBannerAction.text = "..."
+                    }
                 },
             )
             isDownloadingOta = false
+            otaBannerProgress.visibility = View.GONE
             result.fold(
                 onSuccess = { apkFile ->
-                    if (OtaUpdater.canInstallPackages(this@MainActivity)) {
+                    if (UpdateManager.canInstallPackages(this@MainActivity)) {
                         otaBannerLabel.text = "Instalando v${release.versionName}..."
                         otaBannerAction.text = "Instalar"
                         otaBannerAction.isEnabled = true
-                        OtaUpdater.launchApkInstaller(this@MainActivity, apkFile)
+                        UpdateManager.launchApkInstaller(this@MainActivity, apkFile)
                     } else {
                         pendingInstallApk = apkFile
                         otaBannerLabel.text = "Permite instalar apps desconocidas"
                         otaBannerAction.text = "Instalar"
                         otaBannerAction.isEnabled = true
                         unknownSourcesLauncher.launch(
-                            OtaUpdater.createUnknownSourcesIntent(this@MainActivity)
+                            UpdateManager.createUnknownSourcesIntent(this@MainActivity)
                         )
                     }
                 },
@@ -412,9 +425,9 @@ class MainActivity : ComponentActivity() {
             minimumHeight = 0
             setOnClickListener {
                 val apk = pendingInstallApk
-                if (apk != null && apk.exists() && OtaUpdater.canInstallPackages(this@MainActivity)) {
+                if (apk != null && apk.exists() && UpdateManager.canInstallPackages(this@MainActivity)) {
                     pendingInstallApk = null
-                    OtaUpdater.launchApkInstaller(this@MainActivity, apk)
+                    UpdateManager.launchApkInstaller(this@MainActivity, apk)
                     return@setOnClickListener
                 }
                 availableRelease?.let { release ->
@@ -434,16 +447,34 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        return LinearLayout(this).apply {
+        val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            addView(otaBannerLabel)
+            addView(otaBannerAction)
+            addView(otaBannerClose)
+        }
+
+        otaBannerProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dpToPx(6),
+            ).apply {
+                topMargin = dpToPx(8)
+            }
+        }
+
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             background = bg
             elevation = dpToPx(6).toFloat()
             setPadding(dpToPx(12), dpToPx(10), dpToPx(10), dpToPx(10))
             visibility = View.GONE
-            addView(otaBannerLabel)
-            addView(otaBannerAction)
-            addView(otaBannerClose)
+            addView(topRow)
+            addView(otaBannerProgress)
         }
     }
 

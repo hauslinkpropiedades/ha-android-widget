@@ -13,7 +13,6 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkRequest
 import androidx.work.WorkerParameters
-import cl.hauslink.hawidget.data.EntityState
 import cl.hauslink.hawidget.data.HaApiClient
 import cl.hauslink.hawidget.data.HaEntitiesConfig
 import cl.hauslink.hawidget.data.SettingsStore
@@ -97,28 +96,7 @@ class HaSyncWorker(
                 val statesResult = haApiClient.getStates()
                 statesResult.fold(
                     onSuccess = { allStates ->
-                        val filtered = mutableMapOf<String, EntityState>()
-                        var fallbackWeather: EntityState? = null
-
-                        allStates.forEach { entity ->
-                            when {
-                                entity.entityId in HaEntitiesConfig.TRACKED_ENTITY_IDS -> {
-                                    filtered[entity.entityId] = trimEntityIfClimate(entity)
-                                }
-                                HaEntitiesConfig.isNonAnwoClimate(entity) -> {
-                                    filtered[entity.entityId] = trimEntityIfClimate(entity)
-                                }
-                                fallbackWeather == null && entity.entityId.startsWith("weather.") -> {
-                                    fallbackWeather = entity
-                                }
-                            }
-                        }
-
-                        if (!filtered.containsKey(HaEntitiesConfig.WEATHER)) {
-                            fallbackWeather?.let { weatherEntity ->
-                                filtered[HaEntitiesConfig.WEATHER_FALLBACK_KEY] = weatherEntity
-                            }
-                        }
+                        val filtered = HaEntitiesConfig.filterTrackedStates(allStates)
 
                         val channel = haApiClient.lastChannel ?: HaApiClient.CHANNEL_LOCAL
                         widgetStateStore.saveSuccess(
@@ -141,24 +119,6 @@ class HaSyncWorker(
                 runCatching { HaDashboardWidget().updateAll(appContext) }
                 kotlin.Result.failure(e)
             }
-        }
-
-        private val CLIMATE_ALLOWED_ATTRS = setOf(
-            "friendly_name",
-            "current_temperature",
-            "temperature",
-            "min_temp",
-            "max_temp",
-            "target_temp_step",
-            "fan_mode",
-            "hvac_modes",
-            "fan_modes",
-        )
-
-        private fun trimEntityIfClimate(entity: EntityState): EntityState {
-            if (!entity.entityId.startsWith("climate.")) return entity
-            val trimmedAttrs = entity.attributes.filterKeys { it in CLIMATE_ALLOWED_ATTRS }
-            return entity.copy(attributes = trimmedAttrs)
         }
     }
 }
