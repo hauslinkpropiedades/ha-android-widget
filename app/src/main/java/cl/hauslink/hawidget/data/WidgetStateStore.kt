@@ -25,7 +25,6 @@ private val Context.widgetStateDataStore: DataStore<Preferences> by preferencesD
 
 data class WidgetStateSnapshot(
     val entities: Map<String, EntityState> = emptyMap(),
-    val temperatureSensors: List<ResolvedTemperatureSensor> = HaEntitiesConfig.resolveTemperatureSensors(entities),
     val connectionType: String = "",
     val isConnected: Boolean = false,
     val updatedAtMillis: Long = 0L,
@@ -48,7 +47,6 @@ class WidgetStateStore(private val context: Context) {
         val decodedEntities = decodeEntities(prefs[Keys.STATES_JSON].orEmpty())
         WidgetStateSnapshot(
             entities = decodedEntities,
-            temperatureSensors = HaEntitiesConfig.resolveTemperatureSensors(decodedEntities),
             connectionType = prefs[Keys.CONNECTION_TYPE].orEmpty(),
             isConnected = prefs[Keys.IS_CONNECTED] ?: false,
             updatedAtMillis = prefs[Keys.UPDATED_AT_MILLIS] ?: 0L,
