@@ -11,6 +11,8 @@ import cl.hauslink.hawidget.data.ResolvedClimateUnit
 import cl.hauslink.hawidget.data.SettingsStore
 import cl.hauslink.hawidget.data.WidgetStateSnapshot
 import cl.hauslink.hawidget.data.WidgetStateStore
+import cl.hauslink.hawidget.realtime.HaRealtimeService
+import cl.hauslink.hawidget.realtime.ScreenStateReceiver
 import cl.hauslink.hawidget.worker.HaSyncWorker
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonObjectBuilder
@@ -317,6 +319,9 @@ class RefreshWidgetAction : ActionCallback {
         glanceId: GlanceId,
         parameters: ActionParameters,
     ) {
-        HaSyncWorker.syncNow(context.applicationContext)
+        val appContext = context.applicationContext
+        HaSyncWorker.syncNow(appContext)
+        ScreenStateReceiver.register(appContext)
+        HaRealtimeService.startIfUnlocked(appContext, forceSync = false)
     }
 }

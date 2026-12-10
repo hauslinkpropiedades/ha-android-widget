@@ -4,6 +4,8 @@ import android.appwidget.AppWidgetManager
 import android.content.Context
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetReceiver
+import cl.hauslink.hawidget.realtime.HaRealtimeService
+import cl.hauslink.hawidget.realtime.ScreenStateReceiver
 import cl.hauslink.hawidget.worker.HaSyncWorker
 
 class HaDashboardWidgetReceiver : GlanceAppWidgetReceiver() {
@@ -12,8 +14,11 @@ class HaDashboardWidgetReceiver : GlanceAppWidgetReceiver() {
 
     override fun onEnabled(context: Context) {
         super.onEnabled(context)
-        HaSyncWorker.schedulePeriodic(context)
-        HaSyncWorker.triggerNow(context)
+        val appContext = context.applicationContext
+        ScreenStateReceiver.register(appContext)
+        HaSyncWorker.schedulePeriodic(appContext)
+        HaSyncWorker.triggerNow(appContext)
+        HaRealtimeService.startIfUnlocked(appContext, forceSync = false)
     }
 
     override fun onUpdate(
@@ -22,12 +27,18 @@ class HaDashboardWidgetReceiver : GlanceAppWidgetReceiver() {
         appWidgetIds: IntArray,
     ) {
         super.onUpdate(context, appWidgetManager, appWidgetIds)
-        HaSyncWorker.schedulePeriodic(context)
-        HaSyncWorker.triggerNow(context)
+        val appContext = context.applicationContext
+        ScreenStateReceiver.register(appContext)
+        HaSyncWorker.schedulePeriodic(appContext)
+        HaSyncWorker.triggerNow(appContext)
+        HaRealtimeService.startIfUnlocked(appContext, forceSync = false)
     }
 
     override fun onDisabled(context: Context) {
         super.onDisabled(context)
-        HaSyncWorker.cancelPeriodic(context)
+        val appContext = context.applicationContext
+        HaSyncWorker.cancelPeriodic(appContext)
+        HaRealtimeService.stop(appContext)
+        ScreenStateReceiver.unregister(appContext)
     }
 }

@@ -83,6 +83,23 @@ class WidgetStateStore(private val context: Context) {
         }
     }
 
+    suspend fun mergeSuccess(
+        updates: Map<String, EntityState>,
+        connectionType: String,
+        updatedAtMillis: Long = System.currentTimeMillis(),
+    ) {
+        if (updates.isEmpty()) return
+        context.widgetStateDataStore.edit { prefs ->
+            val existing = decodeEntities(prefs[Keys.STATES_JSON].orEmpty())
+            val merged = existing + updates
+            prefs[Keys.STATES_JSON] = encodeEntities(merged)
+            prefs[Keys.CONNECTION_TYPE] = connectionType
+            prefs[Keys.IS_CONNECTED] = true
+            prefs[Keys.UPDATED_AT_MILLIS] = updatedAtMillis
+            prefs.remove(Keys.ERROR_MESSAGE)
+        }
+    }
+
     suspend fun saveError(errorMessage: String?) {
         context.widgetStateDataStore.edit { prefs ->
             prefs[Keys.IS_CONNECTED] = false
