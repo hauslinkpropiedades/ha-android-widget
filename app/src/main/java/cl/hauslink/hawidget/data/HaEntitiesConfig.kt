@@ -1,5 +1,21 @@
 package cl.hauslink.hawidget.data
 
+data class LightEntityConfig(
+    val entityId: String,
+    val label: String,
+)
+
+data class TemperatureSensorConfig(
+    val entityId: String,
+    val shortLabel: String,
+)
+
+data class ResolvedTemperatureSensor(
+    val entityId: String,
+    val shortLabel: String,
+    val temperature: Double?,
+)
+
 data class CameraPtzConfig(
     val up: String,
     val down: String,
@@ -86,11 +102,50 @@ object HaEntitiesConfig {
     const val CURRENT_ALERT_THRESHOLD = "input_number.umbral_exceso_amperes"
     const val DEFAULT_CURRENT_ALERT_AMPS = 34.0
 
-    val LIGHT_ENTITY_IDS: List<String> = listOf(
-        "switch.luces_estacionamiento_luces_estacionamiento",
-        "switch.luces_frontis_y_living_luz_frontis_1",
-        "switch.luces_frontis_y_living_luz_frontis_2",
-        "switch.luces_frontis_y_living_luz_living",
+    val LIGHTS: List<LightEntityConfig> = listOf(
+        LightEntityConfig(
+            entityId = "switch.luces_estacionamiento_luces_estacionamiento",
+            label = "luces estacionamiento",
+        ),
+        LightEntityConfig(
+            entityId = "switch.luces_frontis_y_living_luz_frontis_1",
+            label = "frontis",
+        ),
+        LightEntityConfig(
+            entityId = "switch.luces_frontis_y_living_luz_frontis_2",
+            label = "focos",
+        ),
+        LightEntityConfig(
+            entityId = "switch.luces_frontis_y_living_luz_living",
+            label = "colgante",
+        ),
+    )
+
+    val LIGHT_ENTITY_IDS: List<String> = LIGHTS.map { it.entityId }
+
+    private val LIGHT_LABELS_BY_ID: Map<String, String> = LIGHTS.associate { it.entityId to it.label }
+
+    val TEMPERATURE_SENSORS: List<TemperatureSensorConfig> = listOf(
+        TemperatureSensorConfig(
+            entityId = "sensor.tuya_living_temperature",
+            shortLabel = "Living",
+        ),
+        TemperatureSensorConfig(
+            entityId = "sensor.tuya_cocina_temperature",
+            shortLabel = "Cocina",
+        ),
+        TemperatureSensorConfig(
+            entityId = "sensor.tuya_matrimonial_temperature",
+            shortLabel = "Matrim",
+        ),
+        TemperatureSensorConfig(
+            entityId = "sensor.tuya_angeles_temperature",
+            shortLabel = "Ángeles",
+        ),
+        TemperatureSensorConfig(
+            entityId = "sensor.tuya_kito_temperature",
+            shortLabel = "Kito",
+        ),
     )
 
     val CAMERAS: List<CameraEntityConfig> = listOf(
@@ -153,14 +208,26 @@ object HaEntitiesConfig {
         add(POWER_CURRENT)
         add(CURRENT_ALERT_THRESHOLD)
         LIGHT_ENTITY_IDS.forEach { add(it) }
+        TEMPERATURE_SENSORS.forEach { add(it.entityId) }
     }
 
-    fun resolveLightLabel(entityId: String, entity: EntityState?): String {
-        val friendlyName = entity?.attributes?.get("friendly_name")?.trim()
-        if (!friendlyName.isNullOrEmpty()) {
-            return friendlyName
+    fun resolveLightLabel(entityId: String): String =
+        LIGHT_LABELS_BY_ID[entityId] ?: entityId.substringAfter('.', entityId)
+
+    fun resolveTemperatureSensors(entities: Map<String, EntityState>): List<ResolvedTemperatureSensor> {
+        return TEMPERATURE_SENSORS.map { sensor ->
+            val rawState = entities[sensor.entityId]?.state?.trim()?.lowercase().orEmpty()
+            val isValid = rawState.isNotBlank() &&
+                rawState != "unavailable" &&
+                rawState != "unknown" &&
+                rawState != "none"
+            val temp = if (isValid) rawState.toDoubleOrNull() else null
+            ResolvedTemperatureSensor(
+                entityId = sensor.entityId,
+                shortLabel = sensor.shortLabel,
+                temperature = temp,
+            )
         }
-        return entityId.substringAfter('.', entityId)
     }
 
     fun isNonAnwoClimate(entity: EntityState): Boolean {
