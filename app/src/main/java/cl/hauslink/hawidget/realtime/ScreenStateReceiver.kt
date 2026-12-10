@@ -25,6 +25,11 @@ class ScreenStateReceiver : BroadcastReceiver() {
                     HaRealtimeService.startIfUnlocked(appContext, forceSync = true)
                 }
             }
+            Intent.ACTION_SCREEN_ON -> {
+                if (isScreenUnlocked(appContext) && hasActiveWidgets(appContext)) {
+                    HaRealtimeService.startIfUnlocked(appContext, forceSync = true)
+                }
+            }
             Intent.ACTION_SCREEN_OFF -> {
                 HaRealtimeService.stop(appContext)
             }
@@ -41,6 +46,7 @@ class ScreenStateReceiver : BroadcastReceiver() {
 
             val filter = IntentFilter().apply {
                 addAction(Intent.ACTION_USER_PRESENT)
+                addAction(Intent.ACTION_SCREEN_ON)
                 addAction(Intent.ACTION_SCREEN_OFF)
             }
             val result = runCatching {
@@ -96,5 +102,6 @@ class BootCompletedReceiver : BroadcastReceiver() {
         ScreenStateReceiver.register(appContext)
         HaSyncWorker.schedulePeriodic(appContext)
         HaSyncWorker.triggerNow(appContext)
+        HaRealtimeService.startIfUnlocked(appContext, forceSync = true)
     }
 }

@@ -29,6 +29,12 @@ object HaWidgetActionKeys {
     val FAN_MODE = ActionParameters.Key<String>("fan_mode")
 }
 
+private fun ensureRealtimeRunning(context: Context) {
+    val appContext = context.applicationContext
+    ScreenStateReceiver.register(appContext)
+    HaRealtimeService.startIfUnlocked(appContext, forceSync = false)
+}
+
 private fun JsonObjectBuilder.putEntityIds(entityIds: List<String>) {
     if (entityIds.size == 1) {
         put("entity_id", entityIds.first())
@@ -79,6 +85,7 @@ class ToggleLightAction : ActionCallback {
             delay(350L)
         }
         HaSyncWorker.syncNow(context.applicationContext)
+        ensureRealtimeRunning(context.applicationContext)
     }
 }
 
@@ -119,6 +126,7 @@ class TurnOffAllLightsAction : ActionCallback {
             delay(350L)
         }
         HaSyncWorker.syncNow(appContext)
+        ensureRealtimeRunning(appContext)
     }
 }
 
@@ -140,6 +148,7 @@ class TriggerGateAction : ActionCallback {
             delay(500L)
         }
         HaSyncWorker.syncNow(context.applicationContext)
+        ensureRealtimeRunning(context.applicationContext)
     }
 }
 
@@ -202,6 +211,7 @@ class ClimateToggleAction : ActionCallback {
             delay(400L)
         }
         HaSyncWorker.syncNow(appContext)
+        ensureRealtimeRunning(appContext)
     }
 }
 
@@ -250,6 +260,7 @@ class ClimateTempDeltaAction : ActionCallback {
             delay(400L)
         }
         HaSyncWorker.syncNow(appContext)
+        ensureRealtimeRunning(appContext)
     }
 }
 
@@ -280,6 +291,7 @@ class ClimateSetModeAction : ActionCallback {
             delay(400L)
         }
         HaSyncWorker.syncNow(appContext)
+        ensureRealtimeRunning(appContext)
     }
 }
 
@@ -310,6 +322,7 @@ class ClimateSetFanAction : ActionCallback {
             delay(400L)
         }
         HaSyncWorker.syncNow(appContext)
+        ensureRealtimeRunning(appContext)
     }
 }
 
@@ -321,7 +334,6 @@ class RefreshWidgetAction : ActionCallback {
     ) {
         val appContext = context.applicationContext
         HaSyncWorker.syncNow(appContext)
-        ScreenStateReceiver.register(appContext)
-        HaRealtimeService.startIfUnlocked(appContext, forceSync = false)
+        ensureRealtimeRunning(appContext)
     }
 }

@@ -8,6 +8,7 @@ data class LightEntityConfig(
 data class TemperatureSensorConfig(
     val entityId: String,
     val shortLabel: String,
+    val keywords: List<String> = emptyList(),
 )
 
 data class ResolvedTemperatureSensor(
@@ -127,25 +128,48 @@ object HaEntitiesConfig {
 
     val TEMPERATURE_SENSORS: List<TemperatureSensorConfig> = listOf(
         TemperatureSensorConfig(
-            entityId = "sensor.tuya_living_temperature",
-            shortLabel = "Living",
-        ),
-        TemperatureSensorConfig(
-            entityId = "sensor.tuya_cocina_temperature",
+            entityId = "sensor.cocina_tdeg_cocina_temperatura",
             shortLabel = "Cocina",
+            keywords = listOf("cocina"),
         ),
         TemperatureSensorConfig(
-            entityId = "sensor.tuya_matrimonial_temperature",
+            entityId = "sensor.tdeg_dormitorio_matrimonial_temperatura",
             shortLabel = "Matrim",
+            keywords = listOf("matrimonial", "matrim", "principal"),
         ),
         TemperatureSensorConfig(
-            entityId = "sensor.tuya_angeles_temperature",
+            entityId = "sensor.dormitorio_angeles_tdeg_pieza_angeles_temperatura",
             shortLabel = "Ángeles",
+            keywords = listOf("angeles", "ángeles"),
         ),
         TemperatureSensorConfig(
-            entityId = "sensor.tuya_kito_temperature",
+            entityId = "sensor.dormitorio_kito_tdeg_pieza_kito_temperatura",
             shortLabel = "Kito",
+            keywords = listOf("kito"),
         ),
+        TemperatureSensorConfig(
+            entityId = "sensor.exterior_tdeg_exterior_temperatura",
+            shortLabel = "Exterior",
+            keywords = listOf("exterior", "patio", "afuera"),
+        ),
+    )
+
+    private val TEMPERATURE_SENSOR_IDS: Set<String> = TEMPERATURE_SENSORS.map { it.entityId }.toSet()
+
+    private val EXCLUDED_TEMPERATURE_TERMS = listOf(
+        "bateria",
+        "batería",
+        "battery",
+        "cpu",
+        "processor",
+        "disk",
+        "gpu",
+        "chip",
+        "router",
+        "nas",
+        "inverter",
+        "galaxy_tab",
+        "tablet",
     )
 
     val CAMERAS: List<CameraEntityConfig> = listOf(
@@ -215,6 +239,7 @@ object HaEntitiesConfig {
         add(POWER_WATTS)
         add(POWER_VOLTAGE)
         add(POWER_CURRENT)
+        add(CURRENT_ALERT_THRESHOLD)
         TEMPERATURE_SENSORS.forEach { add(it.entityId) }
         LIGHT_ENTITY_IDS.forEach { add(it) }
         add(GATE_SENSOR)
@@ -245,6 +270,9 @@ object HaEntitiesConfig {
                 isNonAnwoClimate(entity) -> {
                     filtered[entity.entityId] = trimEntityIfClimate(entity)
                 }
+                isAmbientTemperatureSensor(entity) -> {
+                    filtered[entity.entityId] = entity
+                }
                 fallbackWeather == null && entity.entityId.startsWith("weather.") -> {
                     fallbackWeather = entity
                 }
@@ -259,30 +287,124 @@ object HaEntitiesConfig {
         return filtered
     }
 
-    private fun trimEntityIfClimate(entity: EntityState): EntityState {
+    fun trimEntityIfClimate(entity: EntityState): EntityState {
         if (!entity.entityId.startsWith("climate.")) return entity
         val trimmedAttrs = entity.attributes.filterKeys { it in CLIMATE_ALLOWED_ATTRS }
         return entity.copy(attributes = trimmedAttrs)
+    }
+
+    fun isAmbientTemperatureSensor(entity: EntityState): Boolean {
+        if (entity.entityId in TEMPERATURE_SENSOR_IDS) return true
+        if (!entity.entityId.startsWith("sensor.")) return false
+        if (!entity.attributes["device_class"]?.equals("temperature", ignoreCase = true).let { it == true }) {
+            return false
+        }
+        if (entity.attributes["entity_category"]?.equals("diagnostic", ignoreCase = true) == true) {
+            return false
+        }
+        val haystack = normalizeText("${entity.entityId} ${entity.attributes["friendly_name"].orEmpty()}")
+        return EXCLUDED_TEMPERATURE_TERMS.none { term -> haystack.contains(normalizeText(term)) }
+    }
+
+    fun isRealtimeTrackedEntity(entity: EntityState): Boolean {
+        return entity.entityId in REALTIME_ENTITY_IDS ||
+            isAmbientTemperatureSensor(entity) ||
+            entity.entityId == WEATHER ||
+            entity.entityId.startsWith("weather.") ||
+            isNonAnwoClimate(entity)
     }
 
     fun resolveLightLabel(entityId: String): String =
         LIGHT_LABELS_BY_ID[entityId] ?: entityId.substringAfter('.', entityId)
 
     fun resolveTemperatureSensors(entities: Map<String, EntityState>): List<ResolvedTemperatureSensor> {
-        return TEMPERATURE_SENSORS.map { sensor ->
-            val rawState = entities[sensor.entityId]?.state?.trim()?.lowercase().orEmpty()
-            val isValid = rawState.isNotBlank() &&
-                rawState != "unavailable" &&
-                rawState != "unknown" &&
-                rawState != "none"
-            val temp = if (isValid) rawState.toDoubleOrNull() else null
-            ResolvedTemperatureSensor(
-                entityId = sensor.entityId,
-                shortLabel = sensor.shortLabel,
-                temperature = temp,
-            )
+        val ambientCandidates = entities.values
+            .filter { isAmbientTemperatureSensor(it) }
+            .sortedBy { it.entityId }
+
+        val assigned = arrayOfNulls<ResolvedTemperatureSensor>(TEMPERATURE_SENSORS.size)
+        val claimedIds = mutableSetOf<String>()
+
+        // Pass 1: exact configured entityId or keyword match among ambient temperature sensors
+        TEMPERATURE_SENSORS.forEachIndexed { idx, slot ->
+            val exactEntity = entities[slot.entityId]
+            val exactTemp = parseTemperatureState(exactEntity?.state)
+            if (exactEntity != null && exactTemp != null) {
+                claimedIds.add(exactEntity.entityId)
+                assigned[idx] = ResolvedTemperatureSensor(
+                    entityId = exactEntity.entityId,
+                    shortLabel = slot.shortLabel,
+                    temperature = exactTemp,
+                )
+                return@forEachIndexed
+            }
+
+            val keywordMatch = ambientCandidates.firstOrNull { candidate ->
+                if (candidate.entityId in claimedIds) return@firstOrNull false
+                if (parseTemperatureState(candidate.state) == null) return@firstOrNull false
+                val haystack = normalizeText("${candidate.entityId} ${candidate.attributes["friendly_name"].orEmpty()}")
+                slot.keywords.any { kw -> haystack.contains(normalizeText(kw)) }
+            }
+            if (keywordMatch != null) {
+                claimedIds.add(keywordMatch.entityId)
+                assigned[idx] = ResolvedTemperatureSensor(
+                    entityId = keywordMatch.entityId,
+                    shortLabel = slot.shortLabel,
+                    temperature = parseTemperatureState(keywordMatch.state),
+                )
+            }
+        }
+
+        // Pass 2: fill any unmatched slot with remaining valid ambient temperature sensors
+        val remaining = ambientCandidates.filter { candidate ->
+            candidate.entityId !in claimedIds && parseTemperatureState(candidate.state) != null
+        }
+        var remIdx = 0
+        return TEMPERATURE_SENSORS.mapIndexed { idx, slot ->
+            assigned[idx] ?: if (remIdx < remaining.size) {
+                val extra = remaining[remIdx++]
+                claimedIds.add(extra.entityId)
+                ResolvedTemperatureSensor(
+                    entityId = extra.entityId,
+                    shortLabel = cleanTemperatureLabel(extra.attributes["friendly_name"], slot.shortLabel),
+                    temperature = parseTemperatureState(extra.state),
+                )
+            } else {
+                ResolvedTemperatureSensor(
+                    entityId = slot.entityId,
+                    shortLabel = slot.shortLabel,
+                    temperature = null,
+                )
+            }
         }
     }
+
+    private fun parseTemperatureState(raw: String?): Double? {
+        val normalized = raw?.trim()?.lowercase().orEmpty()
+        if (normalized.isBlank() ||
+            normalized == "unavailable" ||
+            normalized == "unknown" ||
+            normalized == "none"
+        ) {
+            return null
+        }
+        return normalized.toDoubleOrNull()
+    }
+
+    private fun cleanTemperatureLabel(friendlyName: String?, fallbackLabel: String): String {
+        if (friendlyName.isNullOrBlank()) return fallbackLabel
+        val cleaned = friendlyName
+            .trim()
+            .replace(Regex("^(?:t°|temp\\.?|temperatura|temperature|sensor\\s+de)\\s*[:·-]?\\s*", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s+(?:temperatura|temperature)$", RegexOption.IGNORE_CASE), "")
+            .trim()
+        return cleaned.ifEmpty { fallbackLabel }
+    }
+
+    private fun normalizeText(value: String): String =
+        java.text.Normalizer.normalize(value, java.text.Normalizer.Form.NFD)
+            .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+            .lowercase()
 
     fun isNonAnwoClimate(entity: EntityState): Boolean {
         if (!entity.entityId.startsWith("climate.")) return false

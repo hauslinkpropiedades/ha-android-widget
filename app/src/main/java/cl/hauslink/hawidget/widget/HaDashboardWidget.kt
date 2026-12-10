@@ -6,7 +6,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.glance.GlanceId
@@ -170,7 +169,6 @@ private fun BraunDashboardContent(snapshot: WidgetStateSnapshot) {
             temperatureSensors = snapshot.temperatureSensors,
             gateSensor = gateSensor,
             gateSwitch = gateSwitch,
-            widgetWidth = widgetSize.width,
             isCompactHeight = isCompactHeight,
             modifier = GlanceModifier
                 .fillMaxWidth()
@@ -1047,7 +1045,6 @@ private fun ControlHogarCard(
     temperatureSensors: List<ResolvedTemperatureSensor>,
     gateSensor: EntityState?,
     gateSwitch: EntityState?,
-    widgetWidth: Dp,
     isCompactHeight: Boolean,
     modifier: GlanceModifier = GlanceModifier,
 ) {
@@ -1055,7 +1052,6 @@ private fun ControlHogarCard(
     val activeLightsCount = lightIds.count {
         entities[it]?.state.equals("on", ignoreCase = true)
     }
-    val lightRows = lightIds.chunked(2)
 
     val gateRaw = gateSensor?.state?.lowercase().orEmpty()
     val gateSwitchRaw = gateSwitch?.state?.lowercase().orEmpty()
@@ -1078,7 +1074,6 @@ private fun ControlHogarCard(
         isGateOpen -> BraunWidgetColors.White
         else -> BraunWidgetColors.Green
     }
-    val useSingleSensorRow = widgetWidth >= 270.dp
     val gateButtonHeight = if (isCompactHeight) 32.dp else 36.dp
 
     Column(
@@ -1136,55 +1131,42 @@ private fun ControlHogarCard(
 
         Spacer(GlanceModifier.height(4.dp))
 
-        // Uniform 2x2 lights grid occupying remaining flexible height
-        Column(
+        // Vertical 50/50 split: 4 lights (left) | 5 temperature sensors (right)
+        Row(
             modifier = GlanceModifier
                 .fillMaxWidth()
                 .defaultWeight(),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            lightRows.forEachIndexed { rowIndex, pair ->
-                if (rowIndex > 0) {
-                    Spacer(GlanceModifier.height(4.dp))
-                }
-                Row(
-                    modifier = GlanceModifier
-                        .fillMaxWidth()
-                        .defaultWeight(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    LightTileButton(
-                        entityId = pair[0],
-                        label = HaEntitiesConfig.resolveLightLabel(pair[0]),
-                        isOn = entities[pair[0]]?.state.equals("on", ignoreCase = true),
-                        modifier = GlanceModifier
-                            .defaultWeight()
-                            .fillMaxHeight(),
-                    )
-                    Spacer(GlanceModifier.width(6.dp))
-                    if (pair.size > 1) {
-                        LightTileButton(
-                            entityId = pair[1],
-                            label = HaEntitiesConfig.resolveLightLabel(pair[1]),
-                            isOn = entities[pair[1]]?.state.equals("on", ignoreCase = true),
-                            modifier = GlanceModifier
-                                .defaultWeight()
-                                .fillMaxHeight(),
-                        )
-                    } else {
-                        Spacer(GlanceModifier.defaultWeight())
+            Column(
+                modifier = GlanceModifier
+                    .defaultWeight()
+                    .fillMaxHeight(),
+            ) {
+                lightIds.forEachIndexed { index, entityId ->
+                    if (index > 0) {
+                        Spacer(GlanceModifier.height(3.dp))
                     }
+                    LightTileButton(
+                        entityId = entityId,
+                        label = HaEntitiesConfig.resolveLightLabel(entityId),
+                        isOn = entities[entityId]?.state.equals("on", ignoreCase = true),
+                        modifier = GlanceModifier
+                            .fillMaxWidth()
+                            .defaultWeight(),
+                    )
                 }
             }
+
+            Spacer(GlanceModifier.width(6.dp))
+
+            AmbientTempSensorsColumn(
+                sensors = temperatureSensors,
+                modifier = GlanceModifier
+                    .defaultWeight()
+                    .fillMaxHeight(),
+            )
         }
-
-        Spacer(GlanceModifier.height(4.dp))
-
-        AmbientTempSensorsStrip(
-            sensors = temperatureSensors,
-            useSingleRow = useSingleSensorRow,
-            isCompactHeight = isCompactHeight,
-            modifier = GlanceModifier.fillMaxWidth(),
-        )
 
         Spacer(GlanceModifier.height(if (isCompactHeight) 4.dp else 5.dp))
 
@@ -1226,147 +1208,52 @@ private fun ControlHogarCard(
 }
 
 @Composable
-private fun AmbientTempSensorsStrip(
+private fun AmbientTempSensorsColumn(
     sensors: List<ResolvedTemperatureSensor>,
-    useSingleRow: Boolean,
-    isCompactHeight: Boolean,
     modifier: GlanceModifier = GlanceModifier,
 ) {
     Column(
         modifier = modifier
             .background(BraunWidgetColors.SensorTrayBg)
-            .cornerRadius(9.dp)
-            .padding(2.dp),
+            .cornerRadius(10.dp)
+            .padding(4.dp),
     ) {
-        if (useSingleRow) {
-            Row(
-                modifier = GlanceModifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                sensors.forEachIndexed { index, sensor ->
-                    if (index > 0) {
-                        Spacer(GlanceModifier.width(3.dp))
-                    }
-                    AmbientTempChipVertical(
-                        sensor = sensor,
-                        chipHeight = if (isCompactHeight) 28.dp else 30.dp,
-                        modifier = GlanceModifier.defaultWeight(),
-                    )
-                }
-            }
-        } else {
-            val topRow = sensors.take(3)
-            val bottomRow = sensors.drop(3)
-            Row(
-                modifier = GlanceModifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                topRow.forEachIndexed { index, sensor ->
-                    if (index > 0) {
-                        Spacer(GlanceModifier.width(3.dp))
-                    }
-                    AmbientTempChipInline(
-                        sensor = sensor,
-                        modifier = GlanceModifier.defaultWeight(),
-                    )
-                }
-            }
-            if (bottomRow.isNotEmpty()) {
+        sensors.take(5).forEachIndexed { index, sensor ->
+            if (index > 0) {
                 Spacer(GlanceModifier.height(2.dp))
-                Row(
-                    modifier = GlanceModifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    bottomRow.forEachIndexed { index, sensor ->
-                        if (index > 0) {
-                            Spacer(GlanceModifier.width(3.dp))
-                        }
-                        AmbientTempChipInline(
-                            sensor = sensor,
-                            modifier = GlanceModifier.defaultWeight(),
-                        )
-                    }
-                }
+            }
+            val tempText = sensor.temperature?.let { String.format(Locale.US, "%.1f°", it) } ?: "--°"
+            Row(
+                modifier = GlanceModifier
+                    .fillMaxWidth()
+                    .defaultWeight()
+                    .background(BraunWidgetColors.SensorChipBg)
+                    .cornerRadius(6.dp)
+                    .padding(horizontal = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = sensor.shortLabel,
+                    style = TextStyle(
+                        color = BraunWidgetColors.TextSecondary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                    ),
+                    maxLines = 1,
+                    modifier = GlanceModifier.defaultWeight(),
+                )
+                Spacer(GlanceModifier.width(4.dp))
+                Text(
+                    text = tempText,
+                    style = TextStyle(
+                        color = BraunWidgetColors.TextPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    maxLines = 1,
+                )
             }
         }
-    }
-}
-
-@Composable
-private fun AmbientTempChipVertical(
-    sensor: ResolvedTemperatureSensor,
-    chipHeight: Dp,
-    modifier: GlanceModifier = GlanceModifier,
-) {
-    val tempText = sensor.temperature?.let { String.format(Locale.US, "%.1f°", it) } ?: "--°"
-
-    Column(
-        modifier = modifier
-            .height(chipHeight)
-            .background(BraunWidgetColors.SensorChipBg)
-            .cornerRadius(7.dp)
-            .padding(horizontal = 2.dp, vertical = 1.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = sensor.shortLabel,
-            style = TextStyle(
-                color = BraunWidgetColors.TextSecondary,
-                fontSize = 8.sp,
-                fontWeight = FontWeight.Medium,
-                textAlign = TextAlign.Center,
-            ),
-            maxLines = 1,
-        )
-        Text(
-            text = tempText,
-            style = TextStyle(
-                color = BraunWidgetColors.TextPrimary,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                textAlign = TextAlign.Center,
-            ),
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
-private fun AmbientTempChipInline(
-    sensor: ResolvedTemperatureSensor,
-    modifier: GlanceModifier = GlanceModifier,
-) {
-    val tempText = sensor.temperature?.let { String.format(Locale.US, "%.1f°", it) } ?: "--°"
-
-    Row(
-        modifier = modifier
-            .height(22.dp)
-            .background(BraunWidgetColors.SensorChipBg)
-            .cornerRadius(6.dp)
-            .padding(horizontal = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = sensor.shortLabel,
-            style = TextStyle(
-                color = BraunWidgetColors.TextSecondary,
-                fontSize = 9.sp,
-                fontWeight = FontWeight.Medium,
-            ),
-            maxLines = 1,
-        )
-        Spacer(GlanceModifier.width(3.dp))
-        Text(
-            text = tempText,
-            style = TextStyle(
-                color = BraunWidgetColors.TextPrimary,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-            ),
-            maxLines = 1,
-        )
     }
 }
 
@@ -1380,7 +1267,7 @@ private fun LightTileButton(
     val bgColor = if (isOn) BraunWidgetColors.LightOnBg else BraunWidgetColors.Inset
     val fgColor = if (isOn) BraunWidgetColors.LightOnText else BraunWidgetColors.TextSecondary
     val dotColor = if (isOn) BraunWidgetColors.LightOnText else BraunWidgetColors.Divider
-    val fontSize = if (label.length > 14) 10.sp else 11.sp
+    val fontSize = if (label.length > 16) 10.sp else 11.sp
 
     Row(
         modifier = modifier
@@ -1391,9 +1278,9 @@ private fun LightTileButton(
                     actionParametersOf(HaWidgetActionKeys.ENTITY_ID to entityId),
                 ),
             )
-            .padding(horizontal = 6.dp, vertical = 2.dp),
+            .padding(horizontal = 8.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalAlignment = Alignment.CenterHorizontally,
+        horizontalAlignment = Alignment.Start,
     ) {
         Box(
             modifier = GlanceModifier
@@ -1401,14 +1288,14 @@ private fun LightTileButton(
                 .background(dotColor)
                 .cornerRadius(3.dp),
         ) {}
-        Spacer(GlanceModifier.width(4.dp))
+        Spacer(GlanceModifier.width(5.dp))
         Text(
             text = label,
             style = TextStyle(
                 color = fgColor,
                 fontSize = fontSize,
                 fontWeight = if (isOn) FontWeight.Bold else FontWeight.Medium,
-                textAlign = TextAlign.Center,
+                textAlign = TextAlign.Start,
             ),
             maxLines = 1,
         )

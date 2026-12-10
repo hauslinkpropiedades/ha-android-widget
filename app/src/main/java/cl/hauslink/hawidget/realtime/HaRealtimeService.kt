@@ -7,6 +7,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
@@ -37,6 +39,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -93,6 +96,7 @@ class HaRealtimeService : Service() {
     private val messageIdCounter = AtomicInteger(1)
     private val updatesMutex = Mutex()
     private val pendingUpdates = linkedMapOf<String, EntityState>()
+    private val dashboardWidget = HaDashboardWidget()
 
     @Volatile
     private var activeWebSocket: WebSocket? = null
@@ -110,13 +114,64 @@ class HaRealtimeService : Service() {
     private var pendingGetStatesId: Int = -1
 
     @Volatile
+    private var pendingPingId: Int = -1
+
+    @Volatile
     private var backoffIndex: Int = 0
 
     private val lastGetStatesSentAtMs = AtomicLong(0L)
+    private val lastInboundMessageAtMs = AtomicLong(0L)
+    private val lastStateEventAtMs = AtomicLong(0L)
+    private val lastWidgetFlushAtMs = AtomicLong(0L)
+    private val pingSentAtMs = AtomicLong(0L)
 
     private var connectJob: Job? = null
     private var reconnectJob: Job? = null
     private var throttleJob: Job? = null
+    private var handshakeTimeoutJob: Job? = null
+    private var watchdogJob: Job? = null
+
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallbackRegistered: Boolean = false
+    private var initialNetworkObserved: Boolean = false
+
+    @Volatile
+    private var lastNetworkHandle: Long = -1L
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            val handle = network.networkHandle
+            if (!initialNetworkObserved) {
+                initialNetworkObserved = true
+                lastNetworkHandle = handle
+                return
+            }
+            if (handle == lastNetworkHandle) return
+            lastNetworkHandle = handle
+
+            if (isShuttingDown ||
+                !ScreenStateReceiver.isScreenUnlocked(applicationContext) ||
+                !ScreenStateReceiver.hasActiveWidgets(applicationContext)
+            ) {
+                return
+            }
+
+            serviceScope.launch {
+                connectionGeneration.incrementAndGet()
+                connectJob?.cancel()
+                reconnectJob?.cancel()
+                handshakeTimeoutJob?.cancel()
+                watchdogJob?.cancel()
+                isAuthenticated = false
+                pendingGetStatesId = -1
+                pendingPingId = -1
+                backoffIndex = 0
+                runCatching { activeWebSocket?.close(1000, "Network changed") }
+                activeWebSocket = null
+                connectFromStart()
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -124,6 +179,7 @@ class HaRealtimeService : Service() {
         widgetStateStore = WidgetStateStore(applicationContext)
         ensureNotificationChannel()
         ensureForeground()
+        registerNetworkCallback()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -146,8 +202,11 @@ class HaRealtimeService : Service() {
             connectionGeneration.incrementAndGet()
             connectJob?.cancel()
             reconnectJob?.cancel()
+            handshakeTimeoutJob?.cancel()
+            watchdogJob?.cancel()
             isAuthenticated = false
             pendingGetStatesId = -1
+            pendingPingId = -1
             runCatching { ws?.close(1000, "Restarting with updated settings") }
             activeWebSocket = null
             backoffIndex = 0
@@ -158,6 +217,9 @@ class HaRealtimeService : Service() {
         if (ws != null && isAuthenticated) {
             if (action == ACTION_START_AND_SYNC) {
                 sendGetStates(ws)
+                if (pendingPingId == -1) {
+                    sendHaPing(ws)
+                }
             }
             return START_NOT_STICKY
         }
@@ -176,10 +238,14 @@ class HaRealtimeService : Service() {
 
     override fun onDestroy() {
         isShuttingDown = true
+        unregisterNetworkCallback()
         connectionGeneration.incrementAndGet()
         connectJob?.cancel()
         reconnectJob?.cancel()
+        handshakeTimeoutJob?.cancel()
+        watchdogJob?.cancel()
         throttleJob?.cancel()
+        pendingPingId = -1
         runCatching { activeWebSocket?.close(1000, "Service destroyed") }
         activeWebSocket = null
         serviceScope.cancel()
@@ -295,8 +361,11 @@ class HaRealtimeService : Service() {
         }
 
         val gen = connectionGeneration.incrementAndGet()
+        handshakeTimeoutJob?.cancel()
+        watchdogJob?.cancel()
         isAuthenticated = false
         pendingGetStatesId = -1
+        pendingPingId = -1
         activeChannel = candidate.channel
         _statusFlow.value = RealtimeStatus(
             state = "Conectando...",
@@ -316,16 +385,21 @@ class HaRealtimeService : Service() {
             object : WebSocketListener() {
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     if (isShuttingDown || gen != connectionGeneration.get()) return
+                    lastInboundMessageAtMs.set(SystemClock.elapsedRealtime())
                     handleIncomingMessage(
                         webSocket = webSocket,
                         rawText = text,
                         token = token,
                         channel = candidate.channel,
+                        candidates = candidates,
                     )
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     if (gen != connectionGeneration.get()) return
+                    handshakeTimeoutJob?.cancel()
+                    watchdogJob?.cancel()
+                    pendingPingId = -1
                     handleSocketDisconnect(
                         candidates = candidates,
                         failedIndex = index,
@@ -335,6 +409,9 @@ class HaRealtimeService : Service() {
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     if (gen != connectionGeneration.get()) return
+                    handshakeTimeoutJob?.cancel()
+                    watchdogJob?.cancel()
+                    pendingPingId = -1
                     handleSocketDisconnect(
                         candidates = candidates,
                         failedIndex = index,
@@ -344,6 +421,29 @@ class HaRealtimeService : Service() {
             },
         )
         activeWebSocket = ws
+
+        val handshakeTimeoutMs = if (candidate.isLocal) {
+            LOCAL_HANDSHAKE_TIMEOUT_MS
+        } else {
+            EXTERNAL_HANDSHAKE_TIMEOUT_MS
+        }
+        handshakeTimeoutJob = serviceScope.launch {
+            delay(handshakeTimeoutMs)
+            if (isShuttingDown || gen != connectionGeneration.get() || isAuthenticated) {
+                return@launch
+            }
+            connectionGeneration.incrementAndGet()
+            runCatching { ws.close(1001, "Handshake timeout") }
+            runCatching { ws.cancel() }
+            if (activeWebSocket === ws) {
+                activeWebSocket = null
+            }
+            handleSocketDisconnect(
+                candidates = candidates,
+                failedIndex = index,
+                token = token,
+            )
+        }
     }
 
     private fun handleSocketDisconnect(
@@ -404,6 +504,7 @@ class HaRealtimeService : Service() {
         rawText: String,
         token: String,
         channel: String,
+        candidates: List<EndpointCandidate>,
     ) {
         val obj = runCatching { Json.parseToJsonElement(rawText).jsonObject }.getOrNull() ?: return
         when (obj["type"]?.jsonPrimitive?.content) {
@@ -416,8 +517,13 @@ class HaRealtimeService : Service() {
             }
 
             "auth_ok" -> {
+                handshakeTimeoutJob?.cancel()
                 isAuthenticated = true
                 backoffIndex = 0
+                pendingPingId = -1
+                val nowElapsed = SystemClock.elapsedRealtime()
+                lastInboundMessageAtMs.set(nowElapsed)
+                lastStateEventAtMs.set(nowElapsed)
                 _statusFlow.value = RealtimeStatus(
                     state = "Conectado",
                     channel = channel,
@@ -426,9 +532,12 @@ class HaRealtimeService : Service() {
                 )
                 sendGetStates(webSocket)
                 sendSubscribeStateChanged(webSocket)
+                startWatchdog(webSocket, candidates, token)
             }
 
             "auth_invalid" -> {
+                handshakeTimeoutJob?.cancel()
+                watchdogJob?.cancel()
                 val msg = obj["message"]?.jsonPrimitive?.content ?: "Token inválido de Home Assistant."
                 _statusFlow.value = RealtimeStatus(
                     state = "Error",
@@ -437,8 +546,18 @@ class HaRealtimeService : Service() {
                 )
                 serviceScope.launch {
                     widgetStateStore.saveError(msg)
-                    runCatching { HaDashboardWidget().updateAll(applicationContext) }
+                    withTimeoutOrNull(WIDGET_UPDATE_TIMEOUT_MS) {
+                        runCatching { dashboardWidget.updateAll(applicationContext) }
+                    }
                     shutdownAndStop()
+                }
+            }
+
+            "pong" -> {
+                val id = obj["id"]?.jsonPrimitive?.intOrNull ?: return
+                if (id == pendingPingId) {
+                    pendingPingId = -1
+                    pingSentAtMs.set(0L)
                 }
             }
 
@@ -446,6 +565,7 @@ class HaRealtimeService : Service() {
                 val id = obj["id"]?.jsonPrimitive?.intOrNull ?: return
                 val success = obj["success"]?.jsonPrimitive?.booleanOrNull ?: false
                 if (id == pendingGetStatesId && success) {
+                    lastStateEventAtMs.set(SystemClock.elapsedRealtime())
                     val resultArray = obj["result"] as? JsonArray ?: return
                     val parsedStates = resultArray.mapNotNull { element ->
                         (element as? JsonObject)?.let(::parseEntityObject)
@@ -456,12 +576,15 @@ class HaRealtimeService : Service() {
                             entities = filtered,
                             connectionType = channel,
                         )
+                        lastWidgetFlushAtMs.set(SystemClock.elapsedRealtime())
                         _statusFlow.value = _statusFlow.value.copy(
                             state = "Conectado",
                             channel = channel,
                             lastEventAtMs = System.currentTimeMillis(),
                         )
-                        runCatching { HaDashboardWidget().updateAll(applicationContext) }
+                        withTimeoutOrNull(WIDGET_UPDATE_TIMEOUT_MS) {
+                            runCatching { dashboardWidget.updateAll(applicationContext) }
+                        }
                     }
                 }
             }
@@ -470,13 +593,65 @@ class HaRealtimeService : Service() {
                 val eventObj = obj["event"] as? JsonObject ?: return
                 if (eventObj["event_type"]?.jsonPrimitive?.content != "state_changed") return
                 val dataObj = eventObj["data"] as? JsonObject ?: return
-                val entityId = dataObj["entity_id"]?.jsonPrimitive?.content ?: return
-                if (entityId !in HaEntitiesConfig.REALTIME_ENTITY_IDS) return
                 val newStateObj = dataObj["new_state"] as? JsonObject ?: return
                 val entityState = parseEntityObject(newStateObj) ?: return
+                if (!HaEntitiesConfig.isRealtimeTrackedEntity(entityState)) return
 
-                enqueueRealtimeUpdate(entityState, channel)
+                lastStateEventAtMs.set(SystemClock.elapsedRealtime())
+                val normalized = HaEntitiesConfig.trimEntityIfClimate(entityState)
+                enqueueRealtimeUpdate(normalized, channel)
             }
+        }
+    }
+
+    private fun startWatchdog(
+        webSocket: WebSocket,
+        candidates: List<EndpointCandidate>,
+        token: String,
+    ) {
+        watchdogJob?.cancel()
+        watchdogJob = serviceScope.launch {
+            while (!isShuttingDown && isAuthenticated && activeWebSocket === webSocket) {
+                delay(WATCHDOG_CHECK_INTERVAL_MS)
+                if (isShuttingDown || !isAuthenticated || activeWebSocket !== webSocket) break
+
+                val now = SystemClock.elapsedRealtime()
+                val currentPingId = pendingPingId
+                if (currentPingId != -1 && now - pingSentAtMs.get() >= PONG_TIMEOUT_MS) {
+                    connectionGeneration.incrementAndGet()
+                    isAuthenticated = false
+                    pendingPingId = -1
+                    runCatching { webSocket.close(1001, "Pong timeout") }
+                    runCatching { webSocket.cancel() }
+                    if (activeWebSocket === webSocket) {
+                        activeWebSocket = null
+                    }
+                    scheduleReconnect(candidates, token)
+                    break
+                }
+
+                if (currentPingId == -1 && now - lastInboundMessageAtMs.get() >= SILENCE_PING_AFTER_MS) {
+                    sendHaPing(webSocket)
+                }
+
+                if (pendingPingId == -1 && now - lastStateEventAtMs.get() >= STALE_STATES_REFRESH_MS) {
+                    sendGetStates(webSocket)
+                }
+            }
+        }
+    }
+
+    private fun sendHaPing(webSocket: WebSocket) {
+        val id = messageIdCounter.getAndIncrement()
+        pendingPingId = id
+        pingSentAtMs.set(SystemClock.elapsedRealtime())
+        val payload = buildJsonObject {
+            put("id", id)
+            put("type", "ping")
+        }.toString()
+        if (!webSocket.send(payload)) {
+            pendingPingId = -1
+            pingSentAtMs.set(0L)
         }
     }
 
@@ -515,7 +690,11 @@ class HaRealtimeService : Service() {
                 if (throttleJob?.isActive == true) return@withLock
                 throttleJob = serviceScope.launch {
                     while (!isShuttingDown) {
-                        delay(THROTTLE_WINDOW_MS)
+                        delay(COALESCE_DELAY_MS)
+                        val elapsedSinceFlush = SystemClock.elapsedRealtime() - lastWidgetFlushAtMs.get()
+                        if (elapsedSinceFlush in 0 until MIN_UPDATE_INTERVAL_MS) {
+                            delay(MIN_UPDATE_INTERVAL_MS - elapsedSinceFlush)
+                        }
                         val batch = updatesMutex.withLock {
                             if (pendingUpdates.isEmpty()) {
                                 emptyMap()
@@ -528,12 +707,15 @@ class HaRealtimeService : Service() {
                             updates = batch,
                             connectionType = channel,
                         )
+                        lastWidgetFlushAtMs.set(SystemClock.elapsedRealtime())
                         _statusFlow.value = _statusFlow.value.copy(
                             state = "Conectado",
                             channel = channel,
                             lastEventAtMs = System.currentTimeMillis(),
                         )
-                        runCatching { HaDashboardWidget().updateAll(applicationContext) }
+                        withTimeoutOrNull(WIDGET_UPDATE_TIMEOUT_MS) {
+                            runCatching { dashboardWidget.updateAll(applicationContext) }
+                        }
                         val hasMore = updatesMutex.withLock { pendingUpdates.isNotEmpty() }
                         if (!hasMore) break
                     }
@@ -600,13 +782,36 @@ class HaRealtimeService : Service() {
         }
     }
 
+    private fun registerNetworkCallback() {
+        if (networkCallbackRegistered) return
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return
+        connectivityManager = manager
+        initialNetworkObserved = false
+        lastNetworkHandle = -1L
+        runCatching {
+            manager.registerDefaultNetworkCallback(networkCallback)
+            networkCallbackRegistered = true
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        if (!networkCallbackRegistered) return
+        networkCallbackRegistered = false
+        runCatching {
+            connectivityManager?.unregisterNetworkCallback(networkCallback)
+        }
+    }
+
     private fun shutdownAndStop() {
         if (isShuttingDown) return
         isShuttingDown = true
         connectionGeneration.incrementAndGet()
         connectJob?.cancel()
         reconnectJob?.cancel()
+        handshakeTimeoutJob?.cancel()
+        watchdogJob?.cancel()
         throttleJob?.cancel()
+        pendingPingId = -1
         runCatching { activeWebSocket?.close(1000, "Screen off") }
         activeWebSocket = null
         if (_statusFlow.value.state != "Error") {
@@ -636,10 +841,18 @@ class HaRealtimeService : Service() {
 
         private const val LOCAL_CONNECT_TIMEOUT_MS = 2500L
         private const val LOCAL_WRITE_TIMEOUT_MS = 3000L
+        private const val LOCAL_HANDSHAKE_TIMEOUT_MS = 4000L
         private const val EXTERNAL_CONNECT_TIMEOUT_MS = 5000L
         private const val EXTERNAL_WRITE_TIMEOUT_MS = 10000L
-        private const val PING_INTERVAL_SECONDS = 25L
-        private const val THROTTLE_WINDOW_MS = 2500L
+        private const val EXTERNAL_HANDSHAKE_TIMEOUT_MS = 7000L
+        private const val PING_INTERVAL_SECONDS = 10L
+        private const val COALESCE_DELAY_MS = 350L
+        private const val MIN_UPDATE_INTERVAL_MS = 1000L
+        private const val WIDGET_UPDATE_TIMEOUT_MS = 6000L
+        private const val WATCHDOG_CHECK_INTERVAL_MS = 5000L
+        private const val SILENCE_PING_AFTER_MS = 12_000L
+        private const val PONG_TIMEOUT_MS = 4000L
+        private const val STALE_STATES_REFRESH_MS = 15_000L
         private const val GET_STATES_DEBOUNCE_MS = 1000L
 
         private val BACKOFF_DELAYS_MS = longArrayOf(2000L, 5000L, 10000L)
