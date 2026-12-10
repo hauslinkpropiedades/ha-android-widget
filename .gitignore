@@ -29,3 +29,8 @@ captures/
 *.log
 .DS_Store
 Thumbs.db
+
+# Signing / Keystores
+keystore/
+*.jks
+*.keystore
