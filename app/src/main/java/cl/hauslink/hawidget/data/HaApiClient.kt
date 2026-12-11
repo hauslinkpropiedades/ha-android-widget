@@ -22,6 +22,15 @@ data class EntityState(
     val attributes: Map<String, String>,
 )
 
+data class ServiceCallResult(
+    val channel: String,
+    val endpointUrl: String,
+    val servicePath: String,
+    val statusCode: Int,
+    val responseBody: String,
+    val localFallbackReason: String? = null,
+)
+
 class HaApiClient(
     private val settingsProvider: suspend () -> AppSettings,
 ) {
@@ -29,6 +38,14 @@ class HaApiClient(
 
     @Volatile
     var lastChannel: String? = null
+        private set
+
+    @Volatile
+    var lastAttemptedUrl: String? = null
+        private set
+
+    @Volatile
+    var lastLocalFallbackReason: String? = null
         private set
 
     private val baseClient = OkHttpClient.Builder().build()
@@ -49,7 +66,7 @@ class HaApiClient(
         return executeWithFallback(
             path = "/api/",
             method = HttpMethod.GET,
-        ) { channel, _ ->
+        ) { channel, _, _ ->
             channel
         }
     }
@@ -58,8 +75,8 @@ class HaApiClient(
         return executeWithFallback(
             path = "/api/states",
             method = HttpMethod.GET,
-        ) { _, body ->
-            parseStates(body)
+        ) { _, response, _ ->
+            parseStates(response.body)
         }
     }
 
@@ -68,19 +85,42 @@ class HaApiClient(
         service: String,
         payloadJson: String,
     ): Result<Unit> {
+        return callServiceWithResult(
+            domain = domain,
+            service = service,
+            payloadJson = payloadJson,
+        ).map { Unit }
+    }
+
+    suspend fun callServiceWithResult(
+        domain: String,
+        service: String,
+        payloadJson: String,
+    ): Result<ServiceCallResult> {
+        val servicePath = "/api/services/${domain.trim()}/${service.trim()}"
         return executeWithFallback(
-            path = "/api/services/${domain.trim()}/${service.trim()}",
+            path = servicePath,
             method = HttpMethod.POST,
             jsonBody = payloadJson,
-        ) { _, _ -> }
+        ) { channel, response, localFallbackReason ->
+            ServiceCallResult(
+                channel = channel,
+                endpointUrl = response.endpointUrl,
+                servicePath = servicePath,
+                statusCode = response.statusCode,
+                responseBody = response.body,
+                localFallbackReason = localFallbackReason,
+            )
+        }
     }
 
     private suspend fun <T> executeWithFallback(
         path: String,
         method: HttpMethod,
         jsonBody: String? = null,
-        parser: (channel: String, body: String) -> T,
+        parser: (channel: String, response: HttpResponseData, localFallbackReason: String?) -> T,
     ): Result<T> = withContext(Dispatchers.IO) {
+        lastLocalFallbackReason = null
         val settings = try {
             settingsProvider()
         } catch (e: CancellationException) {
@@ -105,23 +145,34 @@ class HaApiClient(
             )
         }
 
+        var localFallbackReason: String? = null
         if (localUrl.isNotEmpty()) {
             try {
-                val body = executeRequest(
+                val response = executeRequest(
                     client = localClient,
                     baseUrl = localUrl,
                     path = path,
                     token = token,
                     method = method,
                     jsonBody = jsonBody,
+                    channel = CHANNEL_LOCAL,
                 )
                 lastChannel = CHANNEL_LOCAL
-                return@withContext Result.success(parser(CHANNEL_LOCAL, body))
+                return@withContext Result.success(parser(CHANNEL_LOCAL, response, null))
             } catch (e: CancellationException) {
                 throw e
             } catch (localError: IOException) {
                 if (externalUrl.isEmpty()) {
                     return@withContext Result.failure(localError)
+                }
+                localFallbackReason = "${localError.javaClass.simpleName}: ${localError.message ?: "I/O error"}"
+                lastLocalFallbackReason = localFallbackReason
+            } catch (localHttpError: HttpStatusException) {
+                if (externalUrl.isNotEmpty() && localHttpError.statusCode >= 500) {
+                    localFallbackReason = "HTTP ${localHttpError.statusCode}"
+                    lastLocalFallbackReason = localFallbackReason
+                } else {
+                    return@withContext Result.failure(localHttpError)
                 }
             } catch (e: Exception) {
                 return@withContext Result.failure(e)
@@ -129,16 +180,17 @@ class HaApiClient(
         }
 
         return@withContext try {
-            val body = executeRequest(
+            val response = executeRequest(
                 client = externalClient,
                 baseUrl = externalUrl,
                 path = path,
                 token = token,
                 method = method,
                 jsonBody = jsonBody,
+                channel = CHANNEL_EXTERNAL,
             )
             lastChannel = CHANNEL_EXTERNAL
-            Result.success(parser(CHANNEL_EXTERNAL, body))
+            Result.success(parser(CHANNEL_EXTERNAL, response, localFallbackReason))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -153,10 +205,13 @@ class HaApiClient(
         token: String,
         method: HttpMethod,
         jsonBody: String?,
-    ): String {
+        channel: String,
+    ): HttpResponseData {
         val normalizedPath = if (path.startsWith("/")) path else "/$path"
+        val fullUrl = "$baseUrl$normalizedPath"
+        lastAttemptedUrl = fullUrl
         val requestBuilder = Request.Builder()
-            .url("$baseUrl$normalizedPath")
+            .url(fullUrl)
             .header("Authorization", "Bearer $token")
             .header("Accept", "application/json")
 
@@ -171,9 +226,19 @@ class HaApiClient(
         client.newCall(requestBuilder.build()).execute().use { response ->
             val responseBody = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                throw HttpStatusException(response.code, response.message, responseBody)
+                throw HttpStatusException(
+                    statusCode = response.code,
+                    statusMessage = response.message,
+                    responseBody = responseBody,
+                    endpointUrl = fullUrl,
+                    channel = channel,
+                )
             }
-            return responseBody
+            return HttpResponseData(
+                statusCode = response.code,
+                body = responseBody,
+                endpointUrl = fullUrl,
+            )
         }
     }
 
@@ -200,6 +265,12 @@ class HaApiClient(
         }
     }
 
+    private data class HttpResponseData(
+        val statusCode: Int,
+        val body: String,
+        val endpointUrl: String,
+    )
+
     private enum class HttpMethod {
         GET,
         POST,
@@ -209,6 +280,8 @@ class HaApiClient(
         val statusCode: Int,
         statusMessage: String,
         val responseBody: String,
+        val endpointUrl: String = "",
+        val channel: String = "",
     ) : Exception("HTTP $statusCode $statusMessage${if (responseBody.isNotBlank()) ": $responseBody" else ""}")
 
     companion object {
@@ -216,7 +289,7 @@ class HaApiClient(
         const val CHANNEL_EXTERNAL = "Externa"
 
         private const val LOCAL_CONNECT_TIMEOUT_MS = 1500L
-        private const val LOCAL_READ_TIMEOUT_MS = 3000L
+        private const val LOCAL_READ_TIMEOUT_MS = 5000L
         private const val EXTERNAL_CONNECT_TIMEOUT_MS = 5000L
         private const val EXTERNAL_READ_TIMEOUT_MS = 10000L
 

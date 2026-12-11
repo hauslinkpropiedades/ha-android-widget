@@ -1,6 +1,7 @@
 package cl.hauslink.hawidget.widget
 
 import android.content.Context
+import android.util.Log
 import androidx.glance.GlanceId
 import androidx.glance.action.ActionParameters
 import androidx.glance.appwidget.action.ActionCallback
@@ -28,6 +29,9 @@ object HaWidgetActionKeys {
     val HVAC_MODE = ActionParameters.Key<String>("hvac_mode")
     val FAN_MODE = ActionParameters.Key<String>("fan_mode")
 }
+
+private const val GATE_LOG_TAG = "HaGateAction"
+private const val GATE_POST_TRIGGER_DELAY_MS = 1500L
 
 private fun ensureRealtimeRunning(context: Context) {
     val appContext = context.applicationContext
@@ -136,19 +140,48 @@ class TriggerGateAction : ActionCallback {
         glanceId: GlanceId,
         parameters: ActionParameters,
     ) {
-        val entityId = parameters[HaWidgetActionKeys.ENTITY_ID] ?: HaEntitiesConfig.GATE_SWITCH
-        val domain = entityId.substringBefore('.', "switch")
-        val client = HaApiClient(SettingsStore(context.applicationContext))
-        val result = client.callService(
+        val appContext = context.applicationContext
+        val entityId = parameters[HaWidgetActionKeys.ENTITY_ID]?.takeIf { it.isNotBlank() }
+            ?: HaEntitiesConfig.GATE_SWITCH
+        val domain = HaEntitiesConfig.GATE_ACTION_DOMAIN
+        val service = HaEntitiesConfig.GATE_ACTION_SERVICE
+        val payload = entityPayload(entityId)
+        val client = HaApiClient(SettingsStore(appContext))
+
+        val result = client.callServiceWithResult(
             domain = domain,
-            service = "turn_on",
-            payloadJson = entityPayload(entityId),
+            service = service,
+            payloadJson = payload,
         )
-        if (result.isSuccess) {
-            delay(500L)
-        }
-        HaSyncWorker.syncNow(context.applicationContext)
-        ensureRealtimeRunning(context.applicationContext)
+
+        result.fold(
+            onSuccess = { response ->
+                val fallbackInfo = response.localFallbackReason?.let { " | fallbackDesdeLan=$it" }.orEmpty()
+                Log.i(
+                    GATE_LOG_TAG,
+                    "Pulso enviado OK | canal=${response.channel} | endpoint=${response.endpointUrl} | servicio=$domain/$service | entity_id=$entityId | http=${response.statusCode}$fallbackInfo",
+                )
+                if (response.statusCode in 200..299) {
+                    delay(GATE_POST_TRIGGER_DELAY_MS)
+                }
+            },
+            onFailure = { error ->
+                val httpStatus = (error as? HaApiClient.HttpStatusException)?.statusCode
+                val endpoint = (error as? HaApiClient.HttpStatusException)?.endpointUrl?.takeIf { it.isNotBlank() }
+                    ?: client.lastAttemptedUrl
+                    ?: "desconocido"
+                val fallbackInfo = client.lastLocalFallbackReason?.let { " | fallbackDesdeLan=$it" }.orEmpty()
+                val httpInfo = httpStatus?.let { " | http=$it" } ?: " | http=N/A"
+                Log.e(
+                    GATE_LOG_TAG,
+                    "Error al accionar portón | endpoint=$endpoint | servicio=$domain/$service | entity_id=$entityId$httpInfo$fallbackInfo | error=${error.javaClass.simpleName}: ${error.message}",
+                    error,
+                )
+            },
+        )
+
+        HaSyncWorker.syncNow(appContext)
+        ensureRealtimeRunning(appContext)
     }
 }
 

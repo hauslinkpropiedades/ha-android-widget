@@ -96,6 +96,8 @@ object HaEntitiesConfig {
 
     const val GATE_SENSOR = "binary_sensor.porton_parcela_estado_porton_parcela"
     const val GATE_SWITCH = "switch.porton_parcela_porton_parcela"
+    const val GATE_ACTION_DOMAIN = "switch"
+    const val GATE_ACTION_SERVICE = "turn_on"
 
     const val POWER_WATTS = "sensor.pasillo_disyuntor_inteligente_tipo_riel_potencia_disyuntor"
     const val POWER_VOLTAGE = "sensor.pasillo_disyuntor_inteligente_tipo_riel_voltaje_disyuntor"

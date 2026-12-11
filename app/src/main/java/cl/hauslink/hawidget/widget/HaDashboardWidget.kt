@@ -112,7 +112,6 @@ private fun BraunDashboardContent(snapshot: WidgetStateSnapshot) {
     val currentEntity = entities[HaEntitiesConfig.POWER_CURRENT]
     val thresholdEntity = entities[HaEntitiesConfig.CURRENT_ALERT_THRESHOLD]
     val gateSensor = entities[HaEntitiesConfig.GATE_SENSOR]
-    val gateSwitch = entities[HaEntitiesConfig.GATE_SWITCH]
 
     val mideaUnits = HaEntitiesConfig.resolveMideaUnits(entities)
 
@@ -168,7 +167,6 @@ private fun BraunDashboardContent(snapshot: WidgetStateSnapshot) {
             entities = entities,
             temperatureSensors = snapshot.temperatureSensors,
             gateSensor = gateSensor,
-            gateSwitch = gateSwitch,
             isCompactHeight = isCompactHeight,
             modifier = GlanceModifier
                 .fillMaxWidth()
@@ -1044,7 +1042,6 @@ private fun ControlHogarCard(
     entities: Map<String, EntityState>,
     temperatureSensors: List<ResolvedTemperatureSensor>,
     gateSensor: EntityState?,
-    gateSwitch: EntityState?,
     isCompactHeight: Boolean,
     modifier: GlanceModifier = GlanceModifier,
 ) {
@@ -1053,14 +1050,17 @@ private fun ControlHogarCard(
         entities[it]?.state.equals("on", ignoreCase = true)
     }
 
-    val gateRaw = gateSensor?.state?.lowercase().orEmpty()
-    val gateSwitchRaw = gateSwitch?.state?.lowercase().orEmpty()
-    val isGateUnavail = gateRaw.isBlank() || gateRaw == "unavailable" || gateRaw == "unknown"
-    val isGateOpen = gateRaw == "on" ||
-        gateRaw == "open" ||
-        gateRaw == "opening" ||
-        gateRaw == "closing" ||
-        gateSwitchRaw == "on"
+    val gateRaw = gateSensor?.state?.trim()?.lowercase().orEmpty()
+    val isGateUnavail = gateRaw.isBlank() ||
+        gateRaw == "unavailable" ||
+        gateRaw == "unknown" ||
+        gateRaw == "none"
+    val isGateOpen = !isGateUnavail && (
+        gateRaw == "on" ||
+            gateRaw == "open" ||
+            gateRaw == "opening" ||
+            gateRaw == "closing"
+        )
 
     val gateLabel = when {
         isGateUnavail -> "Portón · Sin señal"
