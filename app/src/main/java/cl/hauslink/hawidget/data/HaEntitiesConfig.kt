@@ -55,6 +55,13 @@ data class ResolvedClimateUnit(
     val fanMode: String,
 )
 
+data class MideaSilenceTargets(
+    val devicePrefix: String,
+    val mideaDeviceId: String?,
+    val promptToneSwitchId: String,
+    val screenDisplaySwitchId: String,
+)
+
 object HaEntitiesConfig {
     const val WEATHER = "weather.casa"
     const val WEATHER_FALLBACK_KEY = "weather.__auto__"
@@ -258,6 +265,8 @@ object HaEntitiesConfig {
         "fan_mode",
         "hvac_modes",
         "fan_modes",
+        "prompt_tone",
+        "screen_display",
     )
 
     fun filterTrackedStates(allStates: List<EntityState>): Map<String, EntityState> {
@@ -271,6 +280,9 @@ object HaEntitiesConfig {
                 }
                 isNonAnwoClimate(entity) -> {
                     filtered[entity.entityId] = trimEntityIfClimate(entity)
+                }
+                isMideaSilenceSwitch(entity) -> {
+                    filtered[entity.entityId] = entity
                 }
                 isAmbientTemperatureSensor(entity) -> {
                     filtered[entity.entityId] = entity
@@ -313,7 +325,8 @@ object HaEntitiesConfig {
             isAmbientTemperatureSensor(entity) ||
             entity.entityId == WEATHER ||
             entity.entityId.startsWith("weather.") ||
-            isNonAnwoClimate(entity)
+            isNonAnwoClimate(entity) ||
+            isMideaSilenceSwitch(entity)
     }
 
     fun resolveLightLabel(entityId: String): String =
@@ -413,6 +426,29 @@ object HaEntitiesConfig {
         val idLower = entity.entityId.lowercase()
         val nameLower = entity.attributes["friendly_name"]?.lowercase().orEmpty()
         return !idLower.contains("anwo") && !nameLower.contains("anwo")
+    }
+
+    /** Resolves associated Midea prompt_tone and screen_display switch IDs from a climate entity ID. */
+    fun resolveMideaSilenceTargets(climateEntityId: String): MideaSilenceTargets? {
+        val trimmed = climateEntityId.trim()
+        if (!trimmed.startsWith("climate.")) return null
+        val objectId = trimmed.removePrefix("climate.")
+        if (objectId.isBlank()) return null
+        val prefix = objectId.removeSuffix("_climate").ifBlank { objectId }
+        val numericDeviceId = prefix.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+        return MideaSilenceTargets(
+            devicePrefix = prefix,
+            mideaDeviceId = numericDeviceId,
+            promptToneSwitchId = "switch.${prefix}_prompt_tone",
+            screenDisplaySwitchId = "switch.${prefix}_screen_display",
+        )
+    }
+
+    /** Matches Midea AC prompt_tone and screen_display switches, excluding screen_display_alternate. */
+    fun isMideaSilenceSwitch(entity: EntityState): Boolean {
+        val idLower = entity.entityId.lowercase()
+        return idLower.startsWith("switch.") &&
+            (idLower.endsWith("_prompt_tone") || idLower.endsWith("_screen_display"))
     }
 
     fun resolveMideaUnits(entities: Map<String, EntityState>): List<ResolvedClimateUnit> {

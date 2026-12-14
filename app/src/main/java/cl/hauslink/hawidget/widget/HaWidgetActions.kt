@@ -6,6 +6,7 @@ import androidx.glance.GlanceId
 import androidx.glance.action.ActionParameters
 import androidx.glance.appwidget.action.ActionCallback
 import androidx.glance.appwidget.updateAll
+import cl.hauslink.hawidget.data.EntityState
 import cl.hauslink.hawidget.data.HaApiClient
 import cl.hauslink.hawidget.data.HaEntitiesConfig
 import cl.hauslink.hawidget.data.ResolvedClimateUnit
@@ -15,6 +16,9 @@ import cl.hauslink.hawidget.data.WidgetStateStore
 import cl.hauslink.hawidget.realtime.HaRealtimeService
 import cl.hauslink.hawidget.realtime.ScreenStateReceiver
 import cl.hauslink.hawidget.worker.HaSyncWorker
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.buildJsonArray
@@ -69,6 +73,25 @@ private fun resolveTargetClimateUnits(
     }
     val selected = onlineUnits.firstOrNull { it.entityId == zone }
     return if (selected != null) listOf(selected) else onlineUnits
+}
+
+private suspend fun executeClimateServiceOnTargets(
+    client: HaApiClient,
+    targets: List<ResolvedClimateUnit>,
+    service: String,
+    payload: Map<String, Any>,
+    syncedStates: Map<String, EntityState>,
+): Boolean = coroutineScope {
+    targets.map { target ->
+        async {
+            client.callMideaClimateSilently(
+                climateEntityId = target.entityId,
+                service = service,
+                payload = payload,
+                syncedStates = syncedStates,
+            )
+        }
+    }.awaitAll().any { it.isSuccess }
 }
 
 class ToggleLightAction : ActionCallback {
@@ -210,37 +233,42 @@ class ClimateToggleAction : ActionCallback {
         val targets = resolveTargetClimateUnits(snapshot, parameters[HaWidgetActionKeys.CLIMATE_ZONE])
         if (targets.isEmpty()) return
 
-        val entityIds = targets.map { it.entityId }
         val isActive = targets.any { it.isOn }
 
         val client = HaApiClient(SettingsStore(appContext))
-        val result = if (isActive) {
-            client.callService(
-                domain = "climate",
+        val anySuccess = if (isActive) {
+            executeClimateServiceOnTargets(
+                client = client,
+                targets = targets,
                 service = "turn_off",
-                payloadJson = buildJsonObject { putEntityIds(entityIds) }.toString(),
+                payload = emptyMap(),
+                syncedStates = snapshot.entities,
             )
         } else {
-            val turnOnResult = client.callService(
-                domain = "climate",
-                service = "turn_on",
-                payloadJson = buildJsonObject { putEntityIds(entityIds) }.toString(),
-            )
-            if (turnOnResult.isFailure) {
-                client.callService(
-                    domain = "climate",
-                    service = "set_hvac_mode",
-                    payloadJson = buildJsonObject {
-                        putEntityIds(entityIds)
-                        put("hvac_mode", "auto")
-                    }.toString(),
-                )
-            } else {
-                turnOnResult
+            coroutineScope {
+                targets.map { target ->
+                    async {
+                        val turnOnResult = client.callMideaClimateSilently(
+                            climateEntityId = target.entityId,
+                            service = "turn_on",
+                            payload = emptyMap(),
+                            syncedStates = snapshot.entities,
+                        )
+                        if (turnOnResult.isFailure) {
+                            client.callMideaClimateSilently(
+                                climateEntityId = target.entityId,
+                                service = "set_hvac_mode",
+                                payload = mapOf("hvac_mode" to "auto"),
+                            )
+                        } else {
+                            turnOnResult
+                        }
+                    }
+                }.awaitAll().any { it.isSuccess }
             }
         }
 
-        if (result.isSuccess) {
+        if (anySuccess) {
             delay(400L)
         }
         HaSyncWorker.syncNow(appContext)
@@ -278,18 +306,15 @@ class ClimateTempDeltaAction : ActionCallback {
             .let { (it / step).roundToInt() * step }
             .coerceIn(safeMin, safeMax)
 
-        val payload = buildJsonObject {
-            putEntityIds(targets.map { it.entityId })
-            put("temperature", nextTemp)
-        }.toString()
-
         val client = HaApiClient(SettingsStore(appContext))
-        val result = client.callService(
-            domain = "climate",
+        val anySuccess = executeClimateServiceOnTargets(
+            client = client,
+            targets = targets,
             service = "set_temperature",
-            payloadJson = payload,
+            payload = mapOf("temperature" to nextTemp),
+            syncedStates = snapshot.entities,
         )
-        if (result.isSuccess) {
+        if (anySuccess) {
             delay(400L)
         }
         HaSyncWorker.syncNow(appContext)
@@ -309,18 +334,15 @@ class ClimateSetModeAction : ActionCallback {
         val targets = resolveTargetClimateUnits(snapshot, parameters[HaWidgetActionKeys.CLIMATE_ZONE])
         if (targets.isEmpty()) return
 
-        val payload = buildJsonObject {
-            putEntityIds(targets.map { it.entityId })
-            put("hvac_mode", mode)
-        }.toString()
-
         val client = HaApiClient(SettingsStore(appContext))
-        val result = client.callService(
-            domain = "climate",
+        val anySuccess = executeClimateServiceOnTargets(
+            client = client,
+            targets = targets,
             service = "set_hvac_mode",
-            payloadJson = payload,
+            payload = mapOf("hvac_mode" to mode),
+            syncedStates = snapshot.entities,
         )
-        if (result.isSuccess) {
+        if (anySuccess) {
             delay(400L)
         }
         HaSyncWorker.syncNow(appContext)
@@ -340,18 +362,15 @@ class ClimateSetFanAction : ActionCallback {
         val targets = resolveTargetClimateUnits(snapshot, parameters[HaWidgetActionKeys.CLIMATE_ZONE])
         if (targets.isEmpty()) return
 
-        val payload = buildJsonObject {
-            putEntityIds(targets.map { it.entityId })
-            put("fan_mode", fanMode)
-        }.toString()
-
         val client = HaApiClient(SettingsStore(appContext))
-        val result = client.callService(
-            domain = "climate",
+        val anySuccess = executeClimateServiceOnTargets(
+            client = client,
+            targets = targets,
             service = "set_fan_mode",
-            payloadJson = payload,
+            payload = mapOf("fan_mode" to fanMode),
+            syncedStates = snapshot.entities,
         )
-        if (result.isSuccess) {
+        if (anySuccess) {
             delay(400L)
         }
         HaSyncWorker.syncNow(appContext)

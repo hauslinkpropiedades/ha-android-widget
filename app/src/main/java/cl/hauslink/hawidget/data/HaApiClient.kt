@@ -1,14 +1,22 @@
 package cl.hauslink.hawidget.data
 
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -78,6 +86,60 @@ class HaApiClient(
         ) { _, response, _ ->
             parseStates(response.body)
         }
+    }
+
+    suspend fun getEntityState(entityId: String): Result<EntityState> {
+        val cleanEntityId = entityId.trim()
+        return executeWithFallback(
+            path = "/api/states/$cleanEntityId",
+            method = HttpMethod.GET,
+        ) { _, response, _ ->
+            parseState(response.body)
+                ?: throw IllegalStateException("Invalid state payload for $cleanEntityId")
+        }
+    }
+
+    /**
+     * Ensures Midea prompt_tone and screen_display are off before dispatching a climate service call.
+     */
+    suspend fun callMideaClimateSilently(
+        climateEntityId: String,
+        service: String,
+        payload: Map<String, Any> = emptyMap(),
+        syncedStates: Map<String, EntityState> = emptyMap(),
+    ): Result<Unit> {
+        val cleanEntityId = climateEntityId.trim()
+        val cleanService = service.trim()
+
+        val silenceAttempt = withTimeoutOrNull(MIDEA_SILENCE_TIMEOUT_MS) {
+            try {
+                ensureMideaSilence(cleanEntityId, syncedStates)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(
+                    MIDEA_SILENCE_LOG_TAG,
+                    "Error silenciando $cleanEntityId antes de climate/$cleanService: ${e.message}",
+                    e,
+                )
+                false
+            }
+        }
+
+        when (silenceAttempt) {
+            null -> Log.w(
+                MIDEA_SILENCE_LOG_TAG,
+                "Timeout (${MIDEA_SILENCE_TIMEOUT_MS}ms) silenciando $cleanEntityId; ejecutando climate/$cleanService igualmente.",
+            )
+            true -> delay(MIDEA_SILENCE_DELAY_MS)
+            false -> Unit
+        }
+
+        return callService(
+            domain = "climate",
+            service = cleanService,
+            payloadJson = buildServicePayloadJson(cleanEntityId, payload),
+        )
     }
 
     suspend fun callService(
@@ -242,27 +304,165 @@ class HaApiClient(
         }
     }
 
+    private suspend fun ensureMideaSilence(
+        climateEntityId: String,
+        syncedStates: Map<String, EntityState>,
+    ): Boolean {
+        val targets = HaEntitiesConfig.resolveMideaSilenceTargets(climateEntityId) ?: return false
+        var sentSilenceCommand = false
+        var cachedClimateState: EntityState? = syncedStates[climateEntityId]
+        var fetchedClimateState = false
+
+        val silencePairs = listOf(
+            "prompt_tone" to targets.promptToneSwitchId,
+            "screen_display" to targets.screenDisplaySwitchId,
+        )
+
+        for ((attributeName, switchEntityId) in silencePairs) {
+            val syncedSwitch = syncedStates[switchEntityId]
+            val switchStateResult = if (syncedSwitch != null) {
+                Result.success(syncedSwitch)
+            } else {
+                getEntityState(switchEntityId)
+            }
+
+            if (switchStateResult.isSuccess) {
+                val switchState = switchStateResult.getOrNull() ?: continue
+                val normalized = switchState.state.trim().lowercase()
+                when (normalized) {
+                    "off" -> Unit
+                    "", "unavailable", "unknown" -> {
+                        Log.w(
+                            MIDEA_SILENCE_LOG_TAG,
+                            "Switch $switchEntityId en estado '$normalized' para $climateEntityId; omitiendo turn_off.",
+                        )
+                    }
+                    else -> {
+                        val turnOffResult = callService(
+                            domain = "switch",
+                            service = "turn_off",
+                            payloadJson = buildJsonObject { put("entity_id", switchEntityId) }.toString(),
+                        )
+                        if (turnOffResult.isSuccess) {
+                            sentSilenceCommand = true
+                        } else {
+                            val err = turnOffResult.exceptionOrNull()
+                            if (err is CancellationException) throw err
+                            Log.w(
+                                MIDEA_SILENCE_LOG_TAG,
+                                "Fallo switch.turn_off en $switchEntityId: ${err?.message}",
+                            )
+                        }
+                    }
+                }
+                continue
+            }
+
+            val lookupError = switchStateResult.exceptionOrNull()
+            if (lookupError is CancellationException) throw lookupError
+
+            if (lookupError is HttpStatusException && lookupError.statusCode == 404 && targets.mideaDeviceId != null) {
+                if (cachedClimateState?.attributes?.containsKey(attributeName) != true && !fetchedClimateState) {
+                    val climateResult = getEntityState(climateEntityId)
+                    val climateError = climateResult.exceptionOrNull()
+                    if (climateError is CancellationException) throw climateError
+                    cachedClimateState = climateResult.getOrNull() ?: cachedClimateState
+                    fetchedClimateState = true
+                }
+
+                val attrValue = cachedClimateState?.attributes?.get(attributeName)?.trim()?.lowercase()
+                if (!attrValue.isNullOrBlank() && attrValue != "null" && attrValue != "false") {
+                    val attrResult = callService(
+                        domain = "midea_ac_lan",
+                        service = "set_attribute",
+                        payloadJson = buildJsonObject {
+                            put("device_id", targets.mideaDeviceId)
+                            put("attribute", attributeName)
+                            put("value", false)
+                        }.toString(),
+                    )
+                    if (attrResult.isSuccess) {
+                        sentSilenceCommand = true
+                    } else {
+                        val err = attrResult.exceptionOrNull()
+                        if (err is CancellationException) throw err
+                        Log.w(
+                            MIDEA_SILENCE_LOG_TAG,
+                            "Fallo midea_ac_lan.set_attribute ($attributeName=false) para $climateEntityId: ${err?.message}",
+                        )
+                    }
+                }
+            } else {
+                Log.w(
+                    MIDEA_SILENCE_LOG_TAG,
+                    "No se pudo consultar $switchEntityId para $climateEntityId: ${lookupError?.message}",
+                )
+            }
+        }
+
+        return sentSilenceCommand
+    }
+
+    private fun buildServicePayloadJson(
+        climateEntityId: String,
+        payload: Map<String, Any>,
+    ): String = buildJsonObject {
+        payload.forEach { (key, value) ->
+            if (key != "entity_id") {
+                put(key, toJsonElement(value))
+            }
+        }
+        put("entity_id", climateEntityId)
+    }.toString()
+
+    private fun toJsonElement(value: Any?): JsonElement = when (value) {
+        null -> JsonNull
+        is JsonElement -> value
+        is String -> JsonPrimitive(value)
+        is Boolean -> JsonPrimitive(value)
+        is Number -> JsonPrimitive(value)
+        is Iterable<*> -> buildJsonArray { value.forEach { add(toJsonElement(it)) } }
+        is Array<*> -> buildJsonArray { value.forEach { add(toJsonElement(it)) } }
+        is Map<*, *> -> buildJsonObject {
+            value.forEach { (k, v) ->
+                if (k != null) {
+                    put(k.toString(), toJsonElement(v))
+                }
+            }
+        }
+        else -> JsonPrimitive(value.toString())
+    }
+
     private fun parseStates(rawJson: String): List<EntityState> {
         val array = Json.parseToJsonElement(rawJson).jsonArray
         return array.mapNotNull { element ->
             val obj = element as? JsonObject ?: return@mapNotNull null
-            val entityId = obj["entity_id"]?.jsonPrimitive?.content ?: return@mapNotNull null
-            val state = obj["state"]?.jsonPrimitive?.content.orEmpty()
-            val attrsObj = obj["attributes"]?.jsonObject
-            val attrs = buildMap {
-                attrsObj?.forEach { (key, value) ->
-                    put(
-                        key,
-                        if (value is JsonPrimitive) value.content else value.toString(),
-                    )
-                }
-            }
-            EntityState(
-                entityId = entityId,
-                state = state,
-                attributes = attrs,
-            )
+            parseStateObject(obj)
         }
+    }
+
+    private fun parseState(rawJson: String): EntityState? {
+        val obj = Json.parseToJsonElement(rawJson) as? JsonObject ?: return null
+        return parseStateObject(obj)
+    }
+
+    private fun parseStateObject(obj: JsonObject): EntityState? {
+        val entityId = obj["entity_id"]?.jsonPrimitive?.content ?: return null
+        val state = obj["state"]?.jsonPrimitive?.content.orEmpty()
+        val attrsObj = obj["attributes"]?.jsonObject
+        val attrs = buildMap {
+            attrsObj?.forEach { (key, value) ->
+                put(
+                    key,
+                    if (value is JsonPrimitive) value.content else value.toString(),
+                )
+            }
+        }
+        return EntityState(
+            entityId = entityId,
+            state = state,
+            attributes = attrs,
+        )
     }
 
     private data class HttpResponseData(
@@ -292,6 +492,9 @@ class HaApiClient(
         private const val LOCAL_READ_TIMEOUT_MS = 5000L
         private const val EXTERNAL_CONNECT_TIMEOUT_MS = 5000L
         private const val EXTERNAL_READ_TIMEOUT_MS = 10000L
+        private const val MIDEA_SILENCE_LOG_TAG = "HaMideaSilence"
+        private const val MIDEA_SILENCE_DELAY_MS = 200L
+        private const val MIDEA_SILENCE_TIMEOUT_MS = 2500L
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
