@@ -1,5 +1,10 @@
 package cl.hauslink.hawidget.data
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+
 data class LightEntityConfig(
     val entityId: String,
     val label: String,
@@ -60,6 +65,11 @@ data class MideaSilenceTargets(
     val mideaDeviceId: String?,
     val promptToneSwitchId: String,
     val screenDisplaySwitchId: String,
+)
+
+data class MideaAuxSwitches(
+    val indirectWindSwitches: List<EntityState>,
+    val secondaryOnSwitches: List<EntityState>,
 )
 
 object HaEntitiesConfig {
@@ -265,8 +275,39 @@ object HaEntitiesConfig {
         "fan_mode",
         "hvac_modes",
         "fan_modes",
+        "swing_modes",
+        "preset_modes",
         "prompt_tone",
         "screen_display",
+    )
+
+    private val MIDEA_MIN_FAN_MODE_ORDER = listOf("1%", "silent", "quiet", "lowest", "low")
+
+    private val MIDEA_INDIRECT_WIND_KEYWORDS = listOf(
+        "indirect_wind",
+        "breeze_away",
+        "avoid_direct_wind",
+        "wind_avoid_me",
+        "breeze_mild",
+    )
+
+    private val MIDEA_SECONDARY_OFF_KEYWORDS = listOf(
+        "screen_display",
+        "display",
+        "led",
+        "eco",
+        "ecomaster",
+        "boost",
+        "turbo",
+        "flash",
+        "sleep",
+        "self_clean",
+        "frost_protection",
+    )
+
+    private val MIDEA_FAN_NUMBER_KEYWORDS = listOf(
+        "fan_speed_percentage",
+        "fan_speed",
     )
 
     fun filterTrackedStates(allStates: List<EntityState>): Map<String, EntityState> {
@@ -282,6 +323,9 @@ object HaEntitiesConfig {
                     filtered[entity.entityId] = trimEntityIfClimate(entity)
                 }
                 isMideaSilenceSwitch(entity) -> {
+                    filtered[entity.entityId] = entity
+                }
+                isMideaFanNumber(entity) -> {
                     filtered[entity.entityId] = entity
                 }
                 isAmbientTemperatureSensor(entity) -> {
@@ -450,6 +494,142 @@ object HaEntitiesConfig {
         return idLower.startsWith("switch.") &&
             (idLower.endsWith("_prompt_tone") || idLower.endsWith("_screen_display"))
     }
+
+    /** Matches Midea AC fan speed percentage number entities. */
+    fun isMideaFanNumber(entity: EntityState): Boolean {
+        val idLower = entity.entityId.lowercase()
+        if (!idLower.startsWith("number.")) return false
+        val objectId = idLower.removePrefix("number.")
+        return hasTokenKeyword(objectId, MIDEA_FAN_NUMBER_KEYWORDS)
+    }
+
+    /** Parses a Home Assistant list attribute stored as a JSON array or comma-separated string. */
+    fun parseAttributeStringList(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        val trimmed = raw.trim()
+        if (trimmed.startsWith("[")) {
+            val parsed = runCatching {
+                (Json.parseToJsonElement(trimmed) as? JsonArray)
+                    ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        return trimmed.removePrefix("[").removeSuffix("]")
+            .split(",")
+            .map { it.trim().trim('"', '\'') }
+            .filter { it.isNotEmpty() }
+    }
+
+    /** Selects the lowest supported Midea fan mode, falling back to the widget's "low" mode. */
+    fun selectMideaMinimumFanMode(climateState: EntityState?): String {
+        val supported = parseAttributeStringList(climateState?.attributes?.get("fan_modes"))
+        for (candidate in MIDEA_MIN_FAN_MODE_ORDER) {
+            val match = supported.firstOrNull { it.equals(candidate, ignoreCase = true) }
+            if (match != null) return match
+        }
+        return "low"
+    }
+
+    /** Returns the supported "off" swing mode value if the entity exposes swing_modes containing "off". */
+    fun resolveSwingOffMode(climateState: EntityState?): String? {
+        val supported = parseAttributeStringList(climateState?.attributes?.get("swing_modes"))
+        return supported.firstOrNull { it.equals("off", ignoreCase = true) }
+    }
+
+    /** Returns the supported "none" preset mode value if the entity exposes preset_modes containing "none". */
+    fun resolvePresetNoneMode(climateState: EntityState?): String? {
+        val supported = parseAttributeStringList(climateState?.attributes?.get("preset_modes"))
+        return supported.firstOrNull { it.equals("none", ignoreCase = true) }
+    }
+
+    /** Resolves an associated fan_speed / fan_speed_percentage number entity for a Midea climate unit. */
+    fun resolveMideaFanSpeedNumberId(
+        climateEntityId: String,
+        states: Map<String, EntityState>,
+    ): String? {
+        val targets = resolveMideaSilenceTargets(climateEntityId) ?: return null
+        return states.values
+            .filter { entity ->
+                matchesDevicePrefix(entity.entityId, "number", targets) &&
+                    hasTokenKeyword(extractDeviceSuffix(entity.entityId, "number", targets), MIDEA_FAN_NUMBER_KEYWORDS)
+            }
+            .minByOrNull { it.entityId }
+            ?.entityId
+    }
+
+    /** Resolves indirect-wind switches to turn on and active secondary switches to turn off. */
+    fun resolveMideaAuxSwitches(
+        climateEntityId: String,
+        states: Map<String, EntityState>,
+    ): MideaAuxSwitches {
+        val targets = resolveMideaSilenceTargets(climateEntityId)
+            ?: return MideaAuxSwitches(emptyList(), emptyList())
+        val deviceSwitches = states.values
+            .filter { matchesDevicePrefix(it.entityId, "switch", targets) }
+            .sortedBy { it.entityId }
+
+        val indirectSwitches = mutableListOf<EntityState>()
+        val secondaryOnSwitches = mutableListOf<EntityState>()
+
+        deviceSwitches.forEach { entity ->
+            val suffix = extractDeviceSuffix(entity.entityId, "switch", targets)
+            if (hasTokenKeyword(suffix, MIDEA_INDIRECT_WIND_KEYWORDS)) {
+                indirectSwitches.add(entity)
+            } else if (
+                hasTokenKeyword(suffix, MIDEA_SECONDARY_OFF_KEYWORDS) &&
+                entity.state.trim().equals("on", ignoreCase = true)
+            ) {
+                secondaryOnSwitches.add(entity)
+            }
+        }
+        return MideaAuxSwitches(
+            indirectWindSwitches = indirectSwitches,
+            secondaryOnSwitches = secondaryOnSwitches,
+        )
+    }
+
+    /** Returns true if the state map already contains any indirect-wind switch for the given climate entity. */
+    fun hasCachedIndirectWindSwitch(
+        climateEntityId: String,
+        states: Map<String, EntityState>,
+    ): Boolean = resolveMideaAuxSwitches(climateEntityId, states).indirectWindSwitches.isNotEmpty()
+
+    private fun matchesDevicePrefix(
+        entityId: String,
+        domain: String,
+        targets: MideaSilenceTargets,
+    ): Boolean {
+        val idLower = entityId.lowercase()
+        val domainPrefix = "$domain."
+        if (!idLower.startsWith(domainPrefix)) return false
+        val objectId = idLower.removePrefix(domainPrefix)
+        val prefixLower = targets.devicePrefix.lowercase()
+        val numericId = targets.mideaDeviceId
+        return objectId.startsWith("${prefixLower}_") ||
+            (numericId != null && numericId.length >= 6 && objectId.contains(numericId))
+    }
+
+    private fun extractDeviceSuffix(
+        entityId: String,
+        domain: String,
+        targets: MideaSilenceTargets,
+    ): String {
+        val objectId = entityId.lowercase().removePrefix("$domain.")
+        val prefixLower = targets.devicePrefix.lowercase()
+        return if (objectId.startsWith("${prefixLower}_")) {
+            objectId.removePrefix("${prefixLower}_")
+        } else {
+            objectId
+        }
+    }
+
+    private fun hasTokenKeyword(text: String, keywords: List<String>): Boolean =
+        keywords.any { kw ->
+            text == kw ||
+                text.startsWith("${kw}_") ||
+                text.endsWith("_${kw}") ||
+                text.contains("_${kw}_")
+        }
 
     fun resolveMideaUnits(entities: Map<String, EntityState>): List<ResolvedClimateUnit> {
         val discovered = entities.values

@@ -10,16 +10,20 @@ import cl.hauslink.hawidget.data.EntityState
 import cl.hauslink.hawidget.data.HaApiClient
 import cl.hauslink.hawidget.data.HaEntitiesConfig
 import cl.hauslink.hawidget.data.ResolvedClimateUnit
+import cl.hauslink.hawidget.data.ServiceCallResult
 import cl.hauslink.hawidget.data.SettingsStore
 import cl.hauslink.hawidget.data.WidgetStateSnapshot
 import cl.hauslink.hawidget.data.WidgetStateStore
 import cl.hauslink.hawidget.realtime.HaRealtimeService
 import cl.hauslink.hawidget.realtime.ScreenStateReceiver
 import cl.hauslink.hawidget.worker.HaSyncWorker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -36,6 +40,9 @@ object HaWidgetActionKeys {
 
 private const val GATE_LOG_TAG = "HaGateAction"
 private const val GATE_POST_TRIGGER_DELAY_MS = 1500L
+private const val MIDEA_DEFAULT_ON_LOG_TAG = "HaMideaDefaultOn"
+private const val MIDEA_DEFAULT_COOL_TEMP = 24.0
+private const val MIDEA_COOL_SETTLE_DELAY_MS = 600L
 
 private fun ensureRealtimeRunning(context: Context) {
     val appContext = context.applicationContext
@@ -245,27 +252,11 @@ class ClimateToggleAction : ActionCallback {
                 syncedStates = snapshot.entities,
             )
         } else {
-            coroutineScope {
-                targets.map { target ->
-                    async {
-                        val turnOnResult = client.callMideaClimateSilently(
-                            climateEntityId = target.entityId,
-                            service = "turn_on",
-                            payload = emptyMap(),
-                            syncedStates = snapshot.entities,
-                        )
-                        if (turnOnResult.isFailure) {
-                            client.callMideaClimateSilently(
-                                climateEntityId = target.entityId,
-                                service = "set_hvac_mode",
-                                payload = mapOf("hvac_mode" to "auto"),
-                            )
-                        } else {
-                            turnOnResult
-                        }
-                    }
-                }.awaitAll().any { it.isSuccess }
-            }
+            turnOnTargetsWithDefaultProfile(
+                client = client,
+                targets = targets,
+                cachedStates = snapshot.entities,
+            )
         }
 
         if (anySuccess) {
@@ -274,6 +265,244 @@ class ClimateToggleAction : ActionCallback {
         HaSyncWorker.syncNow(appContext)
         ensureRealtimeRunning(appContext)
     }
+}
+
+private fun hasCachedDefaultOnMetadata(
+    climateEntityId: String,
+    states: Map<String, EntityState>,
+): Boolean {
+    val attrs = states[climateEntityId]?.attributes ?: return false
+    return attrs.containsKey("fan_modes") &&
+        attrs.containsKey("swing_modes") &&
+        attrs.containsKey("preset_modes")
+}
+
+private suspend fun turnOnTargetsWithDefaultProfile(
+    client: HaApiClient,
+    targets: List<ResolvedClimateUnit>,
+    cachedStates: Map<String, EntityState>,
+): Boolean {
+    val initialStates = if (targets.any { !hasCachedDefaultOnMetadata(it.entityId, cachedStates) }) {
+        client.getStates().fold(
+            onSuccess = { allStates ->
+                Log.i(
+                    MIDEA_DEFAULT_ON_LOG_TAG,
+                    "Pre-carga GET /api/states -> http=200 entidades=${allStates.size} canal=${client.lastChannel ?: "?"}",
+                )
+                cachedStates + allStates.associateBy { it.entityId }
+            },
+            onFailure = { err ->
+                if (err is CancellationException) throw err
+                val httpCode = (err as? HaApiClient.HttpStatusException)?.statusCode?.toString() ?: "N/A"
+                Log.w(
+                    MIDEA_DEFAULT_ON_LOG_TAG,
+                    "Pre-carga GET /api/states fallo -> http=$httpCode error=${err.message}; usando cache",
+                )
+                cachedStates
+            },
+        )
+    } else {
+        cachedStates
+    }
+
+    val statesMutex = Mutex()
+    var postSettleStates: Map<String, EntityState>? = null
+    var postSettleFetched = false
+
+    suspend fun resolvePostSettleStates(climateEntityId: String): Map<String, EntityState> {
+        if (HaEntitiesConfig.hasCachedIndirectWindSwitch(climateEntityId, initialStates)) {
+            return initialStates
+        }
+        return statesMutex.withLock {
+            if (!postSettleFetched) {
+                postSettleFetched = true
+                client.getStates().fold(
+                    onSuccess = { allStates ->
+                        Log.i(
+                            MIDEA_DEFAULT_ON_LOG_TAG,
+                            "Post-settle GET /api/states -> http=200 entidades=${allStates.size} canal=${client.lastChannel ?: "?"}",
+                        )
+                        postSettleStates = initialStates + allStates.associateBy { it.entityId }
+                    },
+                    onFailure = { err ->
+                        if (err is CancellationException) throw err
+                        val httpCode = (err as? HaApiClient.HttpStatusException)?.statusCode?.toString() ?: "N/A"
+                        Log.w(
+                            MIDEA_DEFAULT_ON_LOG_TAG,
+                            "Post-settle GET /api/states fallo -> http=$httpCode error=${err.message}; usando cache",
+                        )
+                    },
+                )
+            }
+            postSettleStates ?: initialStates
+        }
+    }
+
+    return coroutineScope {
+        targets.map { target ->
+            async {
+                applyDefaultOnProfileToUnit(
+                    client = client,
+                    climateEntityId = target.entityId,
+                    initialStates = initialStates,
+                    resolvePostSettleStates = ::resolvePostSettleStates,
+                )
+            }
+        }.awaitAll().any { it }
+    }
+}
+
+private suspend fun applyDefaultOnProfileToUnit(
+    client: HaApiClient,
+    climateEntityId: String,
+    initialStates: Map<String, EntityState>,
+    resolvePostSettleStates: suspend (String) -> Map<String, EntityState>,
+): Boolean {
+    val climateState = initialStates[climateEntityId]
+    val fanMode = HaEntitiesConfig.selectMideaMinimumFanMode(climateState)
+    val fanNumberId = HaEntitiesConfig.resolveMideaFanSpeedNumberId(climateEntityId, initialStates)
+    val swingOff = HaEntitiesConfig.resolveSwingOffMode(climateState)
+    val presetNone = HaEntitiesConfig.resolvePresetNoneMode(climateState)
+
+    Log.i(
+        MIDEA_DEFAULT_ON_LOG_TAG,
+        "[$climateEntityId] Perfil default ON | fan_mode=$fanMode | fan_number=${fanNumberId ?: "none"} | swing_off=${swingOff ?: "none"} | preset_none=${presetNone ?: "none"}",
+    )
+
+    var anySuccess = false
+
+    suspend fun dispatchAndLog(
+        step: String,
+        domain: String,
+        service: String,
+        targetId: String,
+        block: suspend () -> Result<ServiceCallResult>,
+    ): Boolean {
+        return try {
+            block().fold(
+                onSuccess = { res ->
+                    anySuccess = true
+                    Log.i(
+                        MIDEA_DEFAULT_ON_LOG_TAG,
+                        "[$climateEntityId][$step] $domain/$service entity=$targetId -> http=${res.statusCode} canal=${res.channel}",
+                    )
+                    true
+                },
+                onFailure = { err ->
+                    if (err is CancellationException) throw err
+                    val httpCode = (err as? HaApiClient.HttpStatusException)?.statusCode?.toString() ?: "N/A"
+                    Log.w(
+                        MIDEA_DEFAULT_ON_LOG_TAG,
+                        "[$climateEntityId][$step] $domain/$service entity=$targetId -> http=$httpCode error=${err.message}",
+                    )
+                    false
+                },
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(
+                MIDEA_DEFAULT_ON_LOG_TAG,
+                "[$climateEntityId][$step] $domain/$service entity=$targetId -> error=${e.javaClass.simpleName}: ${e.message}",
+            )
+            false
+        }
+    }
+
+    // 2a) Encender en frío y fijar 24.0 °C
+    dispatchAndLog("2a-hvac", "climate", "set_hvac_mode", climateEntityId) {
+        client.callMideaClimateSilentlyWithResult(
+            climateEntityId = climateEntityId,
+            service = "set_hvac_mode",
+            payload = mapOf("hvac_mode" to "cool"),
+            syncedStates = initialStates,
+        )
+    }
+    dispatchAndLog("2a-temp", "climate", "set_temperature", climateEntityId) {
+        client.callServiceWithResult(
+            domain = "climate",
+            service = "set_temperature",
+            entityId = climateEntityId,
+            payload = mapOf(
+                "temperature" to MIDEA_DEFAULT_COOL_TEMP,
+                "hvac_mode" to "cool",
+            ),
+        )
+    }
+
+    // 2b) Fijar velocidad mínima (Bajo 1%)
+    dispatchAndLog("2b-fan", "climate", "set_fan_mode", climateEntityId) {
+        client.callServiceWithResult(
+            domain = "climate",
+            service = "set_fan_mode",
+            entityId = climateEntityId,
+            payload = mapOf("fan_mode" to fanMode),
+        )
+    }
+    if (fanNumberId != null) {
+        dispatchAndLog("2b-fan-num", "number", "set_value", fanNumberId) {
+            client.callServiceWithResult(
+                domain = "number",
+                service = "set_value",
+                entityId = fanNumberId,
+                payload = mapOf("value" to 1),
+            )
+        }
+    }
+
+    // 2c) Desactivar swing y presets extra
+    if (swingOff != null) {
+        dispatchAndLog("2c-swing", "climate", "set_swing_mode", climateEntityId) {
+            client.callServiceWithResult(
+                domain = "climate",
+                service = "set_swing_mode",
+                entityId = climateEntityId,
+                payload = mapOf("swing_mode" to swingOff),
+            )
+        }
+    }
+    if (presetNone != null) {
+        dispatchAndLog("2c-preset", "climate", "set_preset_mode", climateEntityId) {
+            client.callServiceWithResult(
+                domain = "climate",
+                service = "set_preset_mode",
+                entityId = climateEntityId,
+                payload = mapOf("preset_mode" to presetNone),
+            )
+        }
+    }
+
+    // 2d) Esperar 600 ms para que el firmware Midea termine de entrar en modo cool
+    delay(MIDEA_COOL_SETTLE_DELAY_MS)
+
+    // 2e) Activar "Evitar viento directo" y apagar switches secundarios en "on"
+    val postStates = resolvePostSettleStates(climateEntityId)
+    val auxSwitches = HaEntitiesConfig.resolveMideaAuxSwitches(climateEntityId, postStates)
+    Log.i(
+        MIDEA_DEFAULT_ON_LOG_TAG,
+        "[$climateEntityId][2e-resolve] indirectWind=${auxSwitches.indirectWindSwitches.joinToString { "${it.entityId}(${it.state})" }.ifEmpty { "none" }} | secondaryOn=${auxSwitches.secondaryOnSwitches.joinToString { "${it.entityId}(${it.state})" }.ifEmpty { "none" }}",
+    )
+
+    auxSwitches.indirectWindSwitches.forEach { sw ->
+        dispatchAndLog("2e-indirect-on", "switch", "turn_on", sw.entityId) {
+            client.callServiceWithResult(
+                domain = "switch",
+                service = "turn_on",
+                entityId = sw.entityId,
+            )
+        }
+    }
+    auxSwitches.secondaryOnSwitches.forEach { sw ->
+        dispatchAndLog("2e-secondary-off", "switch", "turn_off", sw.entityId) {
+            client.callServiceWithResult(
+                domain = "switch",
+                service = "turn_off",
+                entityId = sw.entityId,
+            )
+        }
+    }
+
+    return anySuccess
 }
 
 class ClimateTempDeltaAction : ActionCallback {

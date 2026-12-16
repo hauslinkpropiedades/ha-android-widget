@@ -108,6 +108,24 @@ class HaApiClient(
         payload: Map<String, Any> = emptyMap(),
         syncedStates: Map<String, EntityState> = emptyMap(),
     ): Result<Unit> {
+        return callMideaClimateSilentlyWithResult(
+            climateEntityId = climateEntityId,
+            service = service,
+            payload = payload,
+            syncedStates = syncedStates,
+        ).map { Unit }
+    }
+
+    /**
+     * Ensures Midea prompt_tone and screen_display are off before dispatching a climate service call,
+     * returning the underlying HTTP result metadata.
+     */
+    suspend fun callMideaClimateSilentlyWithResult(
+        climateEntityId: String,
+        service: String,
+        payload: Map<String, Any> = emptyMap(),
+        syncedStates: Map<String, EntityState> = emptyMap(),
+    ): Result<ServiceCallResult> {
         val cleanEntityId = climateEntityId.trim()
         val cleanService = service.trim()
 
@@ -135,10 +153,24 @@ class HaApiClient(
             false -> Unit
         }
 
-        return callService(
+        return callServiceWithResult(
             domain = "climate",
             service = cleanService,
-            payloadJson = buildServicePayloadJson(cleanEntityId, payload),
+            entityId = cleanEntityId,
+            payload = payload,
+        )
+    }
+
+    suspend fun callServiceWithResult(
+        domain: String,
+        service: String,
+        entityId: String,
+        payload: Map<String, Any> = emptyMap(),
+    ): Result<ServiceCallResult> {
+        return callServiceWithResult(
+            domain = domain,
+            service = service,
+            payloadJson = buildServicePayloadJson(entityId.trim(), payload),
         )
     }
 
