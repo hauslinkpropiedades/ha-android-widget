@@ -1,5 +1,6 @@
 package cl.hauslink.hawidget.data
 
+import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -7,21 +8,25 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class EntityState(
@@ -39,10 +44,27 @@ data class ServiceCallResult(
     val localFallbackReason: String? = null,
 )
 
-class HaApiClient(
+class HaApiClient private constructor(
+    private val appContext: Context?,
     private val settingsProvider: suspend () -> AppSettings,
 ) {
-    constructor(settingsStore: SettingsStore) : this({ settingsStore.getSettings() })
+    constructor(settingsProvider: suspend () -> AppSettings) : this(
+        appContext = null,
+        settingsProvider = settingsProvider,
+    )
+
+    constructor(settingsStore: SettingsStore) : this(
+        appContext = null,
+        settingsProvider = { settingsStore.getSettings() },
+    )
+
+    constructor(
+        context: Context,
+        settingsStore: SettingsStore = SettingsStore(context.applicationContext),
+    ) : this(
+        appContext = context.applicationContext,
+        settingsProvider = { settingsStore.getSettings() },
+    )
 
     @Volatile
     var lastChannel: String? = null
@@ -206,6 +228,186 @@ class HaApiClient(
                 localFallbackReason = localFallbackReason,
             )
         }
+    }
+
+    /**
+     * Dispatches `POST /api/services/midea_ac_lan/set_attribute`, encoding `device_id` as a JSON
+     * Long integer whenever it is purely numeric.
+     */
+    suspend fun callMideaSetAttributeWithResult(
+        mideaDeviceId: String,
+        attribute: String,
+        value: Any,
+    ): Result<ServiceCallResult> {
+        val cleanDeviceId = mideaDeviceId.trim()
+        val numericDeviceId = cleanDeviceId
+            .takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+            ?.toLongOrNull()
+        val payloadJson = buildJsonObject {
+            if (numericDeviceId != null) {
+                put("device_id", numericDeviceId)
+            } else {
+                put("device_id", cleanDeviceId)
+            }
+            put("attribute", attribute.trim())
+            put("value", toJsonElement(value))
+        }.toString()
+        return callServiceWithResult(
+            domain = "midea_ac_lan",
+            service = "set_attribute",
+            payloadJson = payloadJson,
+        )
+    }
+
+    /**
+     * Resolves real `midea_ac_lan` device IDs and sibling entities for the target climate entities
+     * via `POST /api/template` (LAN -> external fallback), cached in memory and SharedPreferences,
+     * with fallback to `GET /api/states` if `/api/template` fails.
+     */
+    suspend fun resolveMideaDeviceMetadata(
+        climateEntityIds: List<String>,
+        cachedStates: Map<String, EntityState> = emptyMap(),
+        forceRefresh: Boolean = false,
+    ): Map<String, MideaDeviceMetadata> {
+        val cleanIds = climateEntityIds
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        if (cleanIds.isEmpty()) return emptyMap()
+
+        loadPersistedMideaMetadataCacheIfNeeded()
+
+        val now = System.currentTimeMillis()
+        val resolved = linkedMapOf<String, MideaDeviceMetadata>()
+        val missingIds = mutableListOf<String>()
+
+        if (!forceRefresh) {
+            cleanIds.forEach { entityId ->
+                val cached = mideaMetadataMemoryCache[entityId]
+                if (cached != null &&
+                    (now - cached.cachedAtMillis) <= MIDEA_METADATA_CACHE_TTL_MS &&
+                    (cached.metadata.mideaDeviceId != null || cached.metadata.siblingEntities.isNotEmpty())
+                ) {
+                    resolved[entityId] = cached.metadata
+                } else {
+                    missingIds.add(entityId)
+                }
+            }
+        } else {
+            missingIds.addAll(cleanIds)
+        }
+
+        if (missingIds.isEmpty()) {
+            Log.i(
+                MIDEA_DEFAULT_ON_LOG_TAG,
+                "Metadata Midea desde cache (${resolved.size}/${cleanIds.size}): " +
+                    resolved.values.joinToString(" | ") {
+                        "${it.climateEntityId}->device_id=${it.mideaDeviceId ?: "none"},fanNum=${it.fanSpeedNumberId ?: "none"},indirect=${it.indirectWindSwitchIds.joinToString(",").ifEmpty { "none" }}"
+                    },
+            )
+            return resolved
+        }
+
+        val templatePayload = buildJsonObject {
+            put("template", buildMideaMetadataTemplate(missingIds))
+        }.toString()
+
+        val templateResult = executeWithFallback(
+            path = "/api/template",
+            method = HttpMethod.POST,
+            jsonBody = templatePayload,
+        ) { channel, response, localFallbackReason ->
+            ServiceCallResult(
+                channel = channel,
+                endpointUrl = response.endpointUrl,
+                servicePath = "/api/template",
+                statusCode = response.statusCode,
+                responseBody = response.body,
+                localFallbackReason = localFallbackReason,
+            )
+        }
+
+        val unresolvedIds = mutableListOf<String>()
+        templateResult.fold(
+            onSuccess = { response ->
+                val parsed = parseMideaMetadataTemplateResponse(
+                    rawBody = response.responseBody,
+                    requestedIds = missingIds,
+                )
+                if (parsed.isEmpty()) {
+                    Log.w(
+                        MIDEA_DEFAULT_ON_LOG_TAG,
+                        "POST /api/template http=${response.statusCode} canal=${response.channel} devolvio JSON vacio o invalido; aplicando fallback GET /api/states.",
+                    )
+                    unresolvedIds.addAll(missingIds)
+                } else {
+                    val persistUpdates = mutableListOf<MideaDeviceMetadata>()
+                    missingIds.forEach { entityId ->
+                        val meta = parsed[entityId]
+                        if (meta != null && (meta.mideaDeviceId != null || meta.siblingEntities.isNotEmpty())) {
+                            resolved[entityId] = meta
+                            persistUpdates.add(meta)
+                        } else {
+                            unresolvedIds.add(entityId)
+                        }
+                    }
+                    if (persistUpdates.isNotEmpty()) {
+                        cacheMideaMetadataEntries(persistUpdates, now)
+                    }
+                    Log.i(
+                        MIDEA_DEFAULT_ON_LOG_TAG,
+                        "POST /api/template http=${response.statusCode} canal=${response.channel} resueltos=${persistUpdates.size}/${missingIds.size}: " +
+                            persistUpdates.joinToString(" | ") {
+                                "${it.climateEntityId}->device_id=${it.mideaDeviceId ?: "none"},fanNum=${it.fanSpeedNumberId ?: "none"},indirect=${it.indirectWindSwitchIds.joinToString(",").ifEmpty { "none" }},sec=${it.secondarySwitchIds.size}"
+                            },
+                    )
+                }
+            },
+            onFailure = { error ->
+                if (error is CancellationException) throw error
+                val httpCode = (error as? HttpStatusException)?.statusCode?.toString() ?: "N/A"
+                Log.w(
+                    MIDEA_DEFAULT_ON_LOG_TAG,
+                    "POST /api/template fallo http=$httpCode error=${error.message}; usando fallback GET /api/states.",
+                )
+                unresolvedIds.addAll(missingIds)
+            },
+        )
+
+        if (unresolvedIds.isNotEmpty()) {
+            val fallbackStates = getStates().fold(
+                onSuccess = { freshStates ->
+                    Log.i(
+                        MIDEA_DEFAULT_ON_LOG_TAG,
+                        "Fallback metadata GET /api/states http=200 entidades=${freshStates.size} canal=${lastChannel ?: "?"}",
+                    )
+                    cachedStates + freshStates.associateBy { it.entityId }
+                },
+                onFailure = { error ->
+                    if (error is CancellationException) throw error
+                    val httpCode = (error as? HttpStatusException)?.statusCode?.toString() ?: "N/A"
+                    Log.w(
+                        MIDEA_DEFAULT_ON_LOG_TAG,
+                        "Fallback metadata GET /api/states fallo http=$httpCode error=${error.message}; usando estados en cache.",
+                    )
+                    cachedStates
+                },
+            )
+
+            unresolvedIds.forEach { entityId ->
+                val fallbackMeta = HaEntitiesConfig.buildFallbackMideaDeviceMetadata(
+                    climateEntityId = entityId,
+                    states = fallbackStates,
+                )
+                resolved[entityId] = fallbackMeta
+                Log.i(
+                    MIDEA_DEFAULT_ON_LOG_TAG,
+                    "Fallback metadata [$entityId] -> device_id=${fallbackMeta.mideaDeviceId ?: "none"},fanNum=${fallbackMeta.fanSpeedNumberId ?: "none"},indirect=${fallbackMeta.indirectWindSwitchIds.joinToString(",").ifEmpty { "none" }}",
+                )
+            }
+        }
+
+        return resolved
     }
 
     private suspend fun <T> executeWithFallback(
@@ -404,14 +606,10 @@ class HaApiClient(
 
                 val attrValue = cachedClimateState?.attributes?.get(attributeName)?.trim()?.lowercase()
                 if (!attrValue.isNullOrBlank() && attrValue != "null" && attrValue != "false") {
-                    val attrResult = callService(
-                        domain = "midea_ac_lan",
-                        service = "set_attribute",
-                        payloadJson = buildJsonObject {
-                            put("device_id", targets.mideaDeviceId)
-                            put("attribute", attributeName)
-                            put("value", false)
-                        }.toString(),
+                    val attrResult = callMideaSetAttributeWithResult(
+                        mideaDeviceId = targets.mideaDeviceId,
+                        attribute = attributeName,
+                        value = false,
                     )
                     if (attrResult.isSuccess) {
                         sentSilenceCommand = true
@@ -434,6 +632,161 @@ class HaApiClient(
 
         return sentSilenceCommand
     }
+
+    private fun buildMideaMetadataTemplate(climateEntityIds: List<String>): String {
+        val targetsArrayJson = buildJsonArray {
+            climateEntityIds.forEach { add(JsonPrimitive(it)) }
+        }.toString()
+        return buildString {
+            append("{% set targets = ")
+            append(targetsArrayJson)
+            append(" %}")
+            append("{% set out = namespace(items=[]) %}")
+            append("{% for eid in targets %}")
+            append("{% set dev = device_id(eid) %}")
+            append("{% set m = namespace(id=none, siblings=[]) %}")
+            append("{% if dev %}")
+            append("{% set idents = device_attr(dev, 'identifiers') or [] %}")
+            append("{% for ident in idents %}")
+            append("{% if (ident | length) >= 2 and (ident[0] | string | lower) == 'midea_ac_lan' %}")
+            append("{% set m.id = ident[1] | string %}")
+            append("{% endif %}")
+            append("{% endfor %}")
+            append("{% set raw_siblings = device_entities(dev) %}")
+            append("{% if raw_siblings %}")
+            append("{% set m.siblings = raw_siblings | list %}")
+            append("{% endif %}")
+            append("{% endif %}")
+            append("{% set out.items = out.items + [{'entity_id': eid, 'midea_device_id': m.id, 'sibling_entities': m.siblings}] %}")
+            append("{% endfor %}")
+            append("{{ out.items | tojson }}")
+        }
+    }
+
+    private fun parseMideaMetadataTemplateResponse(
+        rawBody: String,
+        requestedIds: List<String>,
+    ): Map<String, MideaDeviceMetadata> {
+        val trimmed = rawBody.trim()
+        if (trimmed.isEmpty()) return emptyMap()
+
+        val root = runCatching { Json.parseToJsonElement(trimmed) }.getOrNull() ?: return emptyMap()
+        val parsed = linkedMapOf<String, MideaDeviceMetadata>()
+
+        fun parseItem(entityId: String, obj: JsonObject) {
+            val cleanId = entityId.trim()
+            if (cleanId.isEmpty()) return
+            val rawDeviceId = (obj["midea_device_id"] as? JsonPrimitive)?.contentOrNull
+            val resolvedDeviceId = HaEntitiesConfig.normalizeMideaDeviceId(rawDeviceId)
+
+            val siblings = (obj["sibling_entities"] as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                .orEmpty()
+
+            parsed[cleanId] = HaEntitiesConfig.classifyMideaDeviceMetadata(
+                climateEntityId = cleanId,
+                mideaDeviceId = resolvedDeviceId,
+                siblingEntities = siblings,
+            )
+        }
+
+        when (root) {
+            is JsonArray -> {
+                root.forEach { element ->
+                    val obj = element as? JsonObject ?: return@forEach
+                    val entityId = (obj["entity_id"] as? JsonPrimitive)?.contentOrNull ?: return@forEach
+                    parseItem(entityId, obj)
+                }
+            }
+            is JsonObject -> {
+                val requestedSet = requestedIds.toSet()
+                root.forEach { (key, element) ->
+                    val obj = element as? JsonObject ?: return@forEach
+                    if (key in requestedSet || key.startsWith("climate.")) {
+                        parseItem(key, obj)
+                    }
+                }
+            }
+            else -> Unit
+        }
+        return parsed
+    }
+
+    private fun loadPersistedMideaMetadataCacheIfNeeded() {
+        val ctx = appContext ?: return
+        synchronized(mideaMetadataCacheLock) {
+            if (mideaMetadataCacheLoadedFromPrefs) return
+            mideaMetadataCacheLoadedFromPrefs = true
+            val prefs = ctx.getSharedPreferences(MIDEA_METADATA_PREFS_NAME, Context.MODE_PRIVATE)
+            val rawJson = prefs.getString(MIDEA_METADATA_PREFS_KEY, null)?.trim().orEmpty()
+            if (rawJson.isEmpty()) return
+            val array = runCatching { Json.parseToJsonElement(rawJson) as? JsonArray }.getOrNull() ?: return
+            array.forEach { element ->
+                val obj = element as? JsonObject ?: return@forEach
+                val climateId = (obj["climate_entity_id"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                if (climateId.isEmpty()) return@forEach
+                val deviceId = (obj["midea_device_id"] as? JsonPrimitive)?.contentOrNull
+                val siblings = (obj["sibling_entities"] as? JsonArray)
+                    ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                    .orEmpty()
+                val cachedAt = (obj["cached_at_ms"] as? JsonPrimitive)?.longOrNull ?: 0L
+                val metadata = HaEntitiesConfig.classifyMideaDeviceMetadata(
+                    climateEntityId = climateId,
+                    mideaDeviceId = deviceId,
+                    siblingEntities = siblings,
+                )
+                mideaMetadataMemoryCache[climateId] = CachedMideaMetadataEntry(
+                    metadata = metadata,
+                    cachedAtMillis = cachedAt,
+                )
+            }
+        }
+    }
+
+    private fun cacheMideaMetadataEntries(
+        entries: List<MideaDeviceMetadata>,
+        cachedAtMillis: Long,
+    ) {
+        synchronized(mideaMetadataCacheLock) {
+            entries.forEach { metadata ->
+                mideaMetadataMemoryCache[metadata.climateEntityId] = CachedMideaMetadataEntry(
+                    metadata = metadata,
+                    cachedAtMillis = cachedAtMillis,
+                )
+            }
+            val ctx = appContext ?: return
+            val encoded = buildJsonArray {
+                mideaMetadataMemoryCache.values.forEach { entry ->
+                    add(
+                        buildJsonObject {
+                            put("climate_entity_id", entry.metadata.climateEntityId)
+                            if (entry.metadata.mideaDeviceId != null) {
+                                put("midea_device_id", entry.metadata.mideaDeviceId)
+                            } else {
+                                put("midea_device_id", JsonNull)
+                            }
+                            put(
+                                "sibling_entities",
+                                buildJsonArray {
+                                    entry.metadata.siblingEntities.forEach { add(JsonPrimitive(it)) }
+                                },
+                            )
+                            put("cached_at_ms", entry.cachedAtMillis)
+                        },
+                    )
+                }
+            }.toString()
+            ctx.getSharedPreferences(MIDEA_METADATA_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(MIDEA_METADATA_PREFS_KEY, encoded)
+                .apply()
+        }
+    }
+
+    private data class CachedMideaMetadataEntry(
+        val metadata: MideaDeviceMetadata,
+        val cachedAtMillis: Long,
+    )
 
     private fun buildServicePayloadJson(
         climateEntityId: String,
@@ -525,8 +878,17 @@ class HaApiClient(
         private const val EXTERNAL_CONNECT_TIMEOUT_MS = 5000L
         private const val EXTERNAL_READ_TIMEOUT_MS = 10000L
         private const val MIDEA_SILENCE_LOG_TAG = "HaMideaSilence"
+        private const val MIDEA_DEFAULT_ON_LOG_TAG = "HaMideaDefaultOn"
         private const val MIDEA_SILENCE_DELAY_MS = 200L
         private const val MIDEA_SILENCE_TIMEOUT_MS = 2500L
+        private const val MIDEA_METADATA_PREFS_NAME = "ha_midea_device_metadata"
+        private const val MIDEA_METADATA_PREFS_KEY = "entries_v1"
+        private const val MIDEA_METADATA_CACHE_TTL_MS = 24L * 60L * 60L * 1000L
+
+        private val mideaMetadataCacheLock = Any()
+        private val mideaMetadataMemoryCache = ConcurrentHashMap<String, CachedMideaMetadataEntry>()
+        @Volatile
+        private var mideaMetadataCacheLoadedFromPrefs = false
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
