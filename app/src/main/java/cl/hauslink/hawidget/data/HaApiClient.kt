@@ -78,19 +78,25 @@ class HaApiClient private constructor(
     var lastLocalFallbackReason: String? = null
         private set
 
-    private val baseClient = OkHttpClient.Builder().build()
+    private val baseClient: OkHttpClient by lazy {
+        OkHttpClient.Builder().build()
+    }
 
-    private val localClient: OkHttpClient = baseClient.newBuilder()
-        .connectTimeout(LOCAL_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        .readTimeout(LOCAL_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        .writeTimeout(LOCAL_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        .build()
+    private val localClient: OkHttpClient by lazy {
+        baseClient.newBuilder()
+            .connectTimeout(LOCAL_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(LOCAL_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .writeTimeout(LOCAL_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .build()
+    }
 
-    private val externalClient: OkHttpClient = baseClient.newBuilder()
-        .connectTimeout(EXTERNAL_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        .readTimeout(EXTERNAL_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        .writeTimeout(EXTERNAL_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        .build()
+    private val externalClient: OkHttpClient by lazy {
+        baseClient.newBuilder()
+            .connectTimeout(EXTERNAL_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(EXTERNAL_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .writeTimeout(EXTERNAL_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .build()
+    }
 
     suspend fun checkConnection(): Result<String> {
         return executeWithFallback(
@@ -218,6 +224,34 @@ class HaApiClient private constructor(
             path = servicePath,
             method = HttpMethod.POST,
             jsonBody = payloadJson,
+        ) { channel, response, localFallbackReason ->
+            ServiceCallResult(
+                channel = channel,
+                endpointUrl = response.endpointUrl,
+                servicePath = servicePath,
+                statusCode = response.statusCode,
+                responseBody = response.body,
+                localFallbackReason = localFallbackReason,
+            )
+        }
+    }
+
+    /**
+     * Dispatches a Home Assistant service call using short LAN -> external timeouts and a shared
+     * OkHttp connection pool so rapid consecutive gate taps do not stall behind long timeouts.
+     */
+    suspend fun callServiceWithShortTimeout(
+        domain: String,
+        service: String,
+        payloadJson: String,
+    ): Result<ServiceCallResult> {
+        val servicePath = "/api/services/${domain.trim()}/${service.trim()}"
+        return executeWithFallback(
+            path = servicePath,
+            method = HttpMethod.POST,
+            jsonBody = payloadJson,
+            localHttpClient = fastLocalClient,
+            externalHttpClient = fastExternalClient,
         ) { channel, response, localFallbackReason ->
             ServiceCallResult(
                 channel = channel,
@@ -414,6 +448,8 @@ class HaApiClient private constructor(
         path: String,
         method: HttpMethod,
         jsonBody: String? = null,
+        localHttpClient: OkHttpClient = localClient,
+        externalHttpClient: OkHttpClient = externalClient,
         parser: (channel: String, response: HttpResponseData, localFallbackReason: String?) -> T,
     ): Result<T> = withContext(Dispatchers.IO) {
         lastLocalFallbackReason = null
@@ -445,7 +481,7 @@ class HaApiClient private constructor(
         if (localUrl.isNotEmpty()) {
             try {
                 val response = executeRequest(
-                    client = localClient,
+                    client = localHttpClient,
                     baseUrl = localUrl,
                     path = path,
                     token = token,
@@ -477,7 +513,7 @@ class HaApiClient private constructor(
 
         return@withContext try {
             val response = executeRequest(
-                client = externalClient,
+                client = externalHttpClient,
                 baseUrl = externalUrl,
                 path = path,
                 token = token,
@@ -877,6 +913,12 @@ class HaApiClient private constructor(
         private const val LOCAL_READ_TIMEOUT_MS = 5000L
         private const val EXTERNAL_CONNECT_TIMEOUT_MS = 5000L
         private const val EXTERNAL_READ_TIMEOUT_MS = 10000L
+        private const val FAST_LOCAL_CONNECT_TIMEOUT_MS = 1000L
+        private const val FAST_LOCAL_READ_TIMEOUT_MS = 2000L
+        private const val FAST_LOCAL_CALL_TIMEOUT_MS = 2500L
+        private const val FAST_EXTERNAL_CONNECT_TIMEOUT_MS = 2000L
+        private const val FAST_EXTERNAL_READ_TIMEOUT_MS = 2500L
+        private const val FAST_EXTERNAL_CALL_TIMEOUT_MS = 3500L
         private const val MIDEA_SILENCE_LOG_TAG = "HaMideaSilence"
         private const val MIDEA_DEFAULT_ON_LOG_TAG = "HaMideaDefaultOn"
         private const val MIDEA_SILENCE_DELAY_MS = 200L
@@ -891,6 +933,28 @@ class HaApiClient private constructor(
         private var mideaMetadataCacheLoadedFromPrefs = false
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        private val fastBaseClient: OkHttpClient by lazy {
+            OkHttpClient.Builder().build()
+        }
+
+        private val fastLocalClient: OkHttpClient by lazy {
+            fastBaseClient.newBuilder()
+                .connectTimeout(FAST_LOCAL_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .readTimeout(FAST_LOCAL_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .writeTimeout(FAST_LOCAL_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .callTimeout(FAST_LOCAL_CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .build()
+        }
+
+        private val fastExternalClient: OkHttpClient by lazy {
+            fastBaseClient.newBuilder()
+                .connectTimeout(FAST_EXTERNAL_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .readTimeout(FAST_EXTERNAL_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .writeTimeout(FAST_EXTERNAL_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .callTimeout(FAST_EXTERNAL_CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .build()
+        }
 
         private val pingClient: OkHttpClient by lazy {
             OkHttpClient.Builder()

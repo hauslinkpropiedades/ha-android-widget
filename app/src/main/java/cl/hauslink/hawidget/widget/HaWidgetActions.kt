@@ -1,6 +1,7 @@
 package cl.hauslink.hawidget.widget
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import androidx.glance.GlanceId
 import androidx.glance.action.ActionParameters
@@ -19,14 +20,20 @@ import cl.hauslink.hawidget.realtime.HaRealtimeService
 import cl.hauslink.hawidget.realtime.ScreenStateReceiver
 import cl.hauslink.hawidget.worker.HaSyncWorker
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.time.Instant
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -39,7 +46,8 @@ object HaWidgetActionKeys {
 }
 
 private const val GATE_LOG_TAG = "HaGateAction"
-private const val GATE_POST_TRIGGER_DELAY_MS = 1500L
+private const val GATE_REFRESH_DEBOUNCE_MS = 500L
+private const val GATE_REFRESH_MIN_INTERVAL_MS = 1000L
 private const val MIDEA_DEFAULT_ON_LOG_TAG = "HaMideaDefaultOn"
 private const val MIDEA_DEFAULT_COOL_TEMP = 24.0
 private const val MIDEA_STAGGER_DELAY_MS = 150L
@@ -199,6 +207,67 @@ class TurnOffAllLightsAction : ActionCallback {
     }
 }
 
+private object GateActionCoordinator {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val refreshLock = Any()
+    private var pendingRefreshJob: Job? = null
+    private var lastRefreshStartedAtMs: Long = 0L
+
+    fun dispatch(block: suspend CoroutineScope.() -> Unit) {
+        scope.launch {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(
+                    GATE_LOG_TAG,
+                    "Unexpected error dispatching gate pulse | ts=${Instant.now()} | error=${e.javaClass.simpleName}: ${e.message}",
+                    e,
+                )
+            }
+        }
+    }
+
+    fun cancelPendingRefresh() {
+        synchronized(refreshLock) {
+            pendingRefreshJob?.cancel()
+            pendingRefreshJob = null
+        }
+    }
+
+    fun scheduleAsyncRefresh(appContext: Context) {
+        synchronized(refreshLock) {
+            pendingRefreshJob?.cancel()
+            pendingRefreshJob = scope.launch {
+                val waitMs = synchronized(refreshLock) {
+                    val elapsedSinceLast = SystemClock.elapsedRealtime() - lastRefreshStartedAtMs
+                    val throttleWait = if (lastRefreshStartedAtMs == 0L) {
+                        0L
+                    } else {
+                        (GATE_REFRESH_MIN_INTERVAL_MS - elapsedSinceLast).coerceAtLeast(0L)
+                    }
+                    maxOf(GATE_REFRESH_DEBOUNCE_MS, throttleWait)
+                }
+                delay(waitMs)
+                synchronized(refreshLock) {
+                    lastRefreshStartedAtMs = SystemClock.elapsedRealtime()
+                }
+                try {
+                    HaSyncWorker.syncNow(appContext)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(
+                        GATE_LOG_TAG,
+                        "Async widget refresh after gate pulse failed | ts=${Instant.now()} | error=${e.javaClass.simpleName}: ${e.message}",
+                    )
+                }
+            }
+        }
+    }
+}
+
 class TriggerGateAction : ActionCallback {
     override suspend fun onAction(
         context: Context,
@@ -209,63 +278,59 @@ class TriggerGateAction : ActionCallback {
         val entityId = parameters[HaWidgetActionKeys.ENTITY_ID]?.takeIf { it.isNotBlank() }
             ?: HaEntitiesConfig.GATE_SWITCH
         val domain = HaEntitiesConfig.GATE_ACTION_DOMAIN
-        val client = HaApiClient(SettingsStore(appContext))
-        val cachedSensorState = WidgetStateStore(appContext)
-            .getSnapshot()
-            .entities[HaEntitiesConfig.GATE_SENSOR]
-            ?.state
-            ?.trim()
-            ?.lowercase()
-        val effectiveSensorState = if (
-            cachedSensorState.isNullOrBlank() ||
-            cachedSensorState == "unavailable" ||
-            cachedSensorState == "unknown"
-        ) {
-            client.getEntityState(HaEntitiesConfig.GATE_SENSOR)
-                .getOrNull()
-                ?.state
-                ?.trim()
-                ?.lowercase()
-                ?: cachedSensorState
-        } else {
-            cachedSensorState
+        val tapTimestamp = Instant.now().toString()
+        val tapStartMs = SystemClock.elapsedRealtime()
+
+        GateActionCoordinator.cancelPendingRefresh()
+
+        GateActionCoordinator.dispatch {
+            val cachedSensorState = runCatching {
+                WidgetStateStore(appContext)
+                    .getSnapshot()
+                    .entities[HaEntitiesConfig.GATE_SENSOR]
+                    ?.state
+                    ?.trim()
+                    ?.lowercase()
+            }.getOrNull()
+            val service = HaEntitiesConfig.resolveGateActionService(cachedSensorState)
+            val payload = entityPayload(entityId)
+            val client = HaApiClient(SettingsStore(appContext))
+
+            val result = client.callServiceWithShortTimeout(
+                domain = domain,
+                service = service,
+                payloadJson = payload,
+            )
+
+            val responseTimestamp = Instant.now().toString()
+            val elapsedMs = (SystemClock.elapsedRealtime() - tapStartMs).coerceAtLeast(0L)
+
+            result.fold(
+                onSuccess = { response ->
+                    val fallbackInfo = response.localFallbackReason?.let { " | fallbackDesdeLan=$it" }.orEmpty()
+                    Log.i(
+                        GATE_LOG_TAG,
+                        "Pulso enviado OK | ts=$responseTimestamp | tapTs=$tapTimestamp | elapsedMs=$elapsedMs | canal=${response.channel} | endpoint=${response.endpointUrl} | sensor=${cachedSensorState ?: "unknown"} | servicio=$domain/$service | entity_id=$entityId | http=${response.statusCode}$fallbackInfo",
+                    )
+                },
+                onFailure = { error ->
+                    val httpStatus = (error as? HaApiClient.HttpStatusException)?.statusCode
+                    val endpoint = (error as? HaApiClient.HttpStatusException)?.endpointUrl?.takeIf { it.isNotBlank() }
+                        ?: client.lastAttemptedUrl
+                        ?: "desconocido"
+                    val fallbackInfo = client.lastLocalFallbackReason?.let { " | fallbackDesdeLan=$it" }.orEmpty()
+                    val httpInfo = httpStatus?.let { " | http=$it" } ?: " | http=N/A"
+                    Log.e(
+                        GATE_LOG_TAG,
+                        "Error al accionar portón | ts=$responseTimestamp | tapTs=$tapTimestamp | elapsedMs=$elapsedMs | endpoint=$endpoint | sensor=${cachedSensorState ?: "unknown"} | servicio=$domain/$service | entity_id=$entityId$httpInfo$fallbackInfo | error=${error.javaClass.simpleName}: ${error.message}",
+                        error,
+                    )
+                },
+            )
+
+            GateActionCoordinator.scheduleAsyncRefresh(appContext)
         }
-        val service = HaEntitiesConfig.resolveGateActionService(effectiveSensorState)
-        val payload = entityPayload(entityId)
 
-        val result = client.callServiceWithResult(
-            domain = domain,
-            service = service,
-            payloadJson = payload,
-        )
-
-        result.fold(
-            onSuccess = { response ->
-                val fallbackInfo = response.localFallbackReason?.let { " | fallbackDesdeLan=$it" }.orEmpty()
-                Log.i(
-                    GATE_LOG_TAG,
-                    "Pulso enviado OK | canal=${response.channel} | endpoint=${response.endpointUrl} | sensor=${effectiveSensorState ?: "unknown"} | servicio=$domain/$service | entity_id=$entityId | http=${response.statusCode}$fallbackInfo",
-                )
-                if (response.statusCode in 200..299) {
-                    delay(GATE_POST_TRIGGER_DELAY_MS)
-                }
-            },
-            onFailure = { error ->
-                val httpStatus = (error as? HaApiClient.HttpStatusException)?.statusCode
-                val endpoint = (error as? HaApiClient.HttpStatusException)?.endpointUrl?.takeIf { it.isNotBlank() }
-                    ?: client.lastAttemptedUrl
-                    ?: "desconocido"
-                val fallbackInfo = client.lastLocalFallbackReason?.let { " | fallbackDesdeLan=$it" }.orEmpty()
-                val httpInfo = httpStatus?.let { " | http=$it" } ?: " | http=N/A"
-                Log.e(
-                    GATE_LOG_TAG,
-                    "Error al accionar portón | endpoint=$endpoint | sensor=${effectiveSensorState ?: "unknown"} | servicio=$domain/$service | entity_id=$entityId$httpInfo$fallbackInfo | error=${error.javaClass.simpleName}: ${error.message}",
-                    error,
-                )
-            },
-        )
-
-        HaSyncWorker.syncNow(appContext)
         ensureRealtimeRunning(appContext)
     }
 }
