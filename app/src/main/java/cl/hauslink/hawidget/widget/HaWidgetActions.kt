@@ -209,9 +209,29 @@ class TriggerGateAction : ActionCallback {
         val entityId = parameters[HaWidgetActionKeys.ENTITY_ID]?.takeIf { it.isNotBlank() }
             ?: HaEntitiesConfig.GATE_SWITCH
         val domain = HaEntitiesConfig.GATE_ACTION_DOMAIN
-        val service = HaEntitiesConfig.GATE_ACTION_SERVICE
-        val payload = entityPayload(entityId)
         val client = HaApiClient(SettingsStore(appContext))
+        val cachedSensorState = WidgetStateStore(appContext)
+            .getSnapshot()
+            .entities[HaEntitiesConfig.GATE_SENSOR]
+            ?.state
+            ?.trim()
+            ?.lowercase()
+        val effectiveSensorState = if (
+            cachedSensorState.isNullOrBlank() ||
+            cachedSensorState == "unavailable" ||
+            cachedSensorState == "unknown"
+        ) {
+            client.getEntityState(HaEntitiesConfig.GATE_SENSOR)
+                .getOrNull()
+                ?.state
+                ?.trim()
+                ?.lowercase()
+                ?: cachedSensorState
+        } else {
+            cachedSensorState
+        }
+        val service = HaEntitiesConfig.resolveGateActionService(effectiveSensorState)
+        val payload = entityPayload(entityId)
 
         val result = client.callServiceWithResult(
             domain = domain,
@@ -224,7 +244,7 @@ class TriggerGateAction : ActionCallback {
                 val fallbackInfo = response.localFallbackReason?.let { " | fallbackDesdeLan=$it" }.orEmpty()
                 Log.i(
                     GATE_LOG_TAG,
-                    "Pulso enviado OK | canal=${response.channel} | endpoint=${response.endpointUrl} | servicio=$domain/$service | entity_id=$entityId | http=${response.statusCode}$fallbackInfo",
+                    "Pulso enviado OK | canal=${response.channel} | endpoint=${response.endpointUrl} | sensor=${effectiveSensorState ?: "unknown"} | servicio=$domain/$service | entity_id=$entityId | http=${response.statusCode}$fallbackInfo",
                 )
                 if (response.statusCode in 200..299) {
                     delay(GATE_POST_TRIGGER_DELAY_MS)
@@ -239,7 +259,7 @@ class TriggerGateAction : ActionCallback {
                 val httpInfo = httpStatus?.let { " | http=$it" } ?: " | http=N/A"
                 Log.e(
                     GATE_LOG_TAG,
-                    "Error al accionar portón | endpoint=$endpoint | servicio=$domain/$service | entity_id=$entityId$httpInfo$fallbackInfo | error=${error.javaClass.simpleName}: ${error.message}",
+                    "Error al accionar portón | endpoint=$endpoint | sensor=${effectiveSensorState ?: "unknown"} | servicio=$domain/$service | entity_id=$entityId$httpInfo$fallbackInfo | error=${error.javaClass.simpleName}: ${error.message}",
                     error,
                 )
             },

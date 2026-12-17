@@ -126,7 +126,21 @@ object HaEntitiesConfig {
     const val GATE_SENSOR = "binary_sensor.porton_parcela_estado_porton_parcela"
     const val GATE_SWITCH = "switch.porton_parcela_porton_parcela"
     const val GATE_ACTION_DOMAIN = "switch"
-    const val GATE_ACTION_SERVICE = "turn_on"
+    const val GATE_ACTION_SERVICE_OPEN = "turn_on"
+    const val GATE_ACTION_SERVICE_CLOSE = "turn_off"
+    const val GATE_ACTION_SERVICE_FALLBACK = "toggle"
+
+    /**
+     * Resolves the inverse Tuya ckmkzq switch_1 command for the current gate contact state:
+     * when doorcontact_state reports open ("on"), firmware ignores switch_1=true and requires
+     * switch_1=false ("turn_off") to pulse the relay; when closed ("off"), it requires "turn_on".
+     */
+    fun resolveGateActionService(sensorState: String?): String =
+        when (sensorState?.trim()?.lowercase()) {
+            "on", "open", "opening" -> GATE_ACTION_SERVICE_CLOSE
+            "off", "closed" -> GATE_ACTION_SERVICE_OPEN
+            else -> GATE_ACTION_SERVICE_FALLBACK
+        }
 
     const val POWER_WATTS = "sensor.pasillo_disyuntor_inteligente_tipo_riel_potencia_disyuntor"
     const val POWER_VOLTAGE = "sensor.pasillo_disyuntor_inteligente_tipo_riel_voltaje_disyuntor"
