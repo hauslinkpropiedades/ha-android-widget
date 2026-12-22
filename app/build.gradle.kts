@@ -22,7 +22,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "cl.hauslink.hawidget"
+        applicationId = "cl.hauslink.hawidgetv2"
         minSdk = 26
         targetSdk = 35
         versionCode = project.findProperty("versionCode")?.toString()?.toIntOrNull() ?: 11
