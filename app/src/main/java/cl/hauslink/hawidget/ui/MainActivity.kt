@@ -1,6 +1,7 @@
 package cl.hauslink.hawidget.ui
 
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -21,7 +22,6 @@ import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -39,7 +39,6 @@ import cl.hauslink.hawidget.data.UpdateReleaseInfo
 import cl.hauslink.hawidget.realtime.HaRealtimeService
 import cl.hauslink.hawidget.worker.HaSyncWorker
 import kotlinx.coroutines.launch
-import java.io.File
 
 class MainActivity : ComponentActivity() {
 
@@ -52,7 +51,6 @@ class MainActivity : ComponentActivity() {
     private lateinit var otaBannerLabel: TextView
     private lateinit var otaBannerAction: Button
     private lateinit var otaBannerClose: TextView
-    private lateinit var otaBannerProgress: ProgressBar
 
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -63,24 +61,12 @@ class MainActivity : ComponentActivity() {
     private var fallbackAttempted: Boolean = false
 
     private var availableRelease: UpdateReleaseInfo? = null
-    private var pendingInstallApk: File? = null
-    private var isDownloadingOta: Boolean = false
 
     private val settingsLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == RESULT_OK) {
             loadConfiguredDashboard(openSettingsIfEmpty = false)
-        }
-    }
-
-    private val unknownSourcesLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) {
-        val apkFile = pendingInstallApk
-        if (apkFile != null && apkFile.exists() && UpdateManager.canInstallPackages(this)) {
-            pendingInstallApk = null
-            UpdateManager.launchApkInstaller(this, apkFile)
         }
     }
 
@@ -205,69 +191,23 @@ class MainActivity : ComponentActivity() {
     private fun checkOtaSilently() {
         lifecycleScope.launch {
             currentSettings = settingsStore.getSettings()
-            UpdateManager.checkForUpdate().onSuccess { result ->
+            UpdateManager.checkForUpdate(applicationContext).onSuccess { result ->
                 if (result is UpdateCheckResult.UpdateAvailable) {
                     availableRelease = result.release
                     otaBannerLabel.text = "Nueva versión v${result.release.versionName}"
-                    otaBannerAction.text = "Descargar e instalar"
+                    otaBannerAction.text = "Abrir release"
                     otaBannerAction.isEnabled = true
-                    otaBannerProgress.visibility = View.GONE
                     otaBannerContainer.visibility = View.VISIBLE
                 }
             }
         }
     }
 
-    private fun downloadAndInstallOta(release: UpdateReleaseInfo) {
-        if (isDownloadingOta) return
-        isDownloadingOta = true
-        otaBannerAction.isEnabled = false
-        otaBannerAction.text = "0%"
-        otaBannerLabel.text = "Descargando v${release.versionName}..."
-        otaBannerProgress.isIndeterminate = false
-        otaBannerProgress.progress = 0
-        otaBannerProgress.visibility = View.VISIBLE
-
-        lifecycleScope.launch {
-            val result = UpdateManager.downloadApk(
-                context = applicationContext,
-                release = release,
-                onProgress = { pct ->
-                    if (pct >= 0) {
-                        otaBannerProgress.isIndeterminate = false
-                        otaBannerProgress.progress = pct
-                        otaBannerAction.text = "$pct%"
-                    } else {
-                        otaBannerProgress.isIndeterminate = true
-                        otaBannerAction.text = "..."
-                    }
-                },
-            )
-            isDownloadingOta = false
-            otaBannerProgress.visibility = View.GONE
-            result.fold(
-                onSuccess = { apkFile ->
-                    if (UpdateManager.canInstallPackages(this@MainActivity)) {
-                        otaBannerLabel.text = "Instalando v${release.versionName}..."
-                        otaBannerAction.text = "Instalar"
-                        otaBannerAction.isEnabled = true
-                        UpdateManager.launchApkInstaller(this@MainActivity, apkFile)
-                    } else {
-                        pendingInstallApk = apkFile
-                        otaBannerLabel.text = "Permite instalar apps desconocidas"
-                        otaBannerAction.text = "Instalar"
-                        otaBannerAction.isEnabled = true
-                        unknownSourcesLauncher.launch(
-                            UpdateManager.createUnknownSourcesIntent(this@MainActivity)
-                        )
-                    }
-                },
-                onFailure = { error ->
-                    otaBannerLabel.text = error.message ?: "Error al descargar"
-                    otaBannerAction.text = "Reintentar"
-                    otaBannerAction.isEnabled = true
-                },
-            )
+    private fun openReleasePage(release: UpdateReleaseInfo) {
+        try {
+            UpdateManager.openReleaseInBrowser(this, release.releaseUrl)
+        } catch (_: ActivityNotFoundException) {
+            otaBannerLabel.text = "No se encontró un navegador"
         }
     }
 
@@ -415,7 +355,7 @@ class MainActivity : ComponentActivity() {
         }
 
         otaBannerAction = Button(this).apply {
-            text = "Descargar e instalar"
+            text = "Abrir release"
             setTextColor(Color.WHITE)
             textSize = 12f
             isAllCaps = false
@@ -424,14 +364,8 @@ class MainActivity : ComponentActivity() {
             minHeight = 0
             minimumHeight = 0
             setOnClickListener {
-                val apk = pendingInstallApk
-                if (apk != null && apk.exists() && UpdateManager.canInstallPackages(this@MainActivity)) {
-                    pendingInstallApk = null
-                    UpdateManager.launchApkInstaller(this@MainActivity, apk)
-                    return@setOnClickListener
-                }
                 availableRelease?.let { release ->
-                    downloadAndInstallOta(release)
+                    openReleasePage(release)
                 }
             }
         }
@@ -455,18 +389,6 @@ class MainActivity : ComponentActivity() {
             addView(otaBannerClose)
         }
 
-        otaBannerProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progress = 0
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dpToPx(6),
-            ).apply {
-                topMargin = dpToPx(8)
-            }
-        }
-
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = bg
@@ -474,7 +396,6 @@ class MainActivity : ComponentActivity() {
             setPadding(dpToPx(12), dpToPx(10), dpToPx(10), dpToPx(10))
             visibility = View.GONE
             addView(topRow)
-            addView(otaBannerProgress)
         }
     }
 
