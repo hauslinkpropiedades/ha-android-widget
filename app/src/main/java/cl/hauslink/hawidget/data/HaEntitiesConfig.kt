@@ -145,6 +145,7 @@ object HaEntitiesConfig {
     const val POWER_WATTS = "sensor.pasillo_disyuntor_inteligente_tipo_riel_potencia_disyuntor"
     const val POWER_VOLTAGE = "sensor.pasillo_disyuntor_inteligente_tipo_riel_voltaje_disyuntor"
     const val POWER_CURRENT = "sensor.pasillo_disyuntor_inteligente_tipo_riel_corriente_disyuntor"
+    const val TERMO_SWITCH = "switch.disyuntor_termo_interruptor"
     const val CURRENT_ALERT_THRESHOLD = "input_number.umbral_exceso_amperes"
     const val DEFAULT_CURRENT_ALERT_AMPS = 34.0
 
@@ -275,6 +276,7 @@ object HaEntitiesConfig {
         add(POWER_WATTS)
         add(POWER_VOLTAGE)
         add(POWER_CURRENT)
+        add(TERMO_SWITCH)
         add(CURRENT_ALERT_THRESHOLD)
         LIGHT_ENTITY_IDS.forEach { add(it) }
         TEMPERATURE_SENSORS.forEach { add(it.entityId) }
@@ -284,6 +286,7 @@ object HaEntitiesConfig {
         add(POWER_WATTS)
         add(POWER_VOLTAGE)
         add(POWER_CURRENT)
+        add(TERMO_SWITCH)
         add(CURRENT_ALERT_THRESHOLD)
         TEMPERATURE_SENSORS.forEach { add(it.entityId) }
         LIGHT_ENTITY_IDS.forEach { add(it) }

@@ -8,19 +8,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.glance.ColorFilter
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
 import androidx.glance.Image
 import androidx.glance.ImageProvider
-import androidx.glance.LocalContext
 import androidx.glance.LocalSize
 import androidx.glance.action.actionParametersOf
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.SizeMode
 import androidx.glance.appwidget.action.actionRunCallback
-import androidx.glance.appwidget.action.actionStartActivity
-import androidx.glance.appwidget.cornerRadius
 import androidx.glance.appwidget.provideContent
 import androidx.glance.background
 import androidx.glance.layout.Alignment
@@ -47,36 +45,32 @@ import cl.hauslink.hawidget.data.ResolvedClimateUnit
 import cl.hauslink.hawidget.data.ResolvedTemperatureSensor
 import cl.hauslink.hawidget.data.WidgetStateSnapshot
 import cl.hauslink.hawidget.data.WidgetStateStore
-import cl.hauslink.hawidget.ui.CamerasActivity
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private object BraunWidgetColors {
-    val Canvas = ColorProvider(Color(0xFFE8E6E1))
-    val Card = ColorProvider(Color(0xFFF4F3EF))
-    val Inset = ColorProvider(Color(0xFFE5E3DD))
-    val Divider = ColorProvider(Color(0xFFD5D2CA))
-    val TextPrimary = ColorProvider(Color(0xFF1C1C1A))
-    val TextSecondary = ColorProvider(Color(0xFF6E6D68))
-    val AccentDark = ColorProvider(Color(0xFF1C1C1A))
-    val OnAccentDark = ColorProvider(Color(0xFFF4F3EF))
-    val CoolBlue = ColorProvider(Color(0xFF2563EB))
-    val CoolBlueBg = ColorProvider(Color(0x1A2563EB))
-    val HeatOrange = ColorProvider(Color(0xFFEA580C))
-    val HeatOrangeBg = ColorProvider(Color(0x1AEA580C))
-    val AutoAmber = ColorProvider(Color(0xFFD97706))
-    val AutoAmberBg = ColorProvider(Color(0x24F59E0B))
-    val LightOnBg = ColorProvider(Color(0xFFEAB308))
-    val LightOnText = ColorProvider(Color(0xFF1A1A1A))
-    val Green = ColorProvider(Color(0xFF2E8B57))
-    val AlertRed = ColorProvider(Color(0xFFDC2626))
-    val AlertRedBg = ColorProvider(Color(0x20DC2626))
-    val SensorTrayBg = ColorProvider(Color(0xFFECEAE4))
-    val SensorChipBg = ColorProvider(Color(0xFFFAF9F6))
+private object BentoWidgetColors {
+    val TextPrimary = ColorProvider(Color(0xFFF4F6F9))
+    val TextSecondary = ColorProvider(Color(0xFF8E97A8))
+    val TextLightMuted = ColorProvider(Color(0xFFCBD2DF))
+    val IconMuted = ColorProvider(Color(0xFF6E788A))
+    val Emerald = ColorProvider(Color(0xFF10D08A))
+    val Cyan = ColorProvider(Color(0xFF17A2E5))
+    val Amber = ColorProvider(Color(0xFFF5A623))
+    val AlertRed = ColorProvider(Color(0xFFF87171))
     val White = ColorProvider(Color(0xFFFFFFFF))
 }
+
+private val LIGHT_DISPLAY_LABELS = mapOf(
+    "switch.luces_estacionamiento_luces_estacionamiento" to "Estacionamiento",
+    "switch.luces_frontis_y_living_luz_frontis_1" to "Frontis",
+    "switch.luces_frontis_y_living_luz_frontis_2" to "Focos",
+    "switch.luces_frontis_y_living_luz_living" to "Colgante",
+)
+
+private val LOW_FAN_MODES = setOf("low", "1%", "silent", "quiet", "lowest")
 
 class HaDashboardWidget : GlanceAppWidget() {
 
@@ -88,86 +82,74 @@ class HaDashboardWidget : GlanceAppWidget() {
 
         provideContent {
             val snapshot by store.snapshotFlow.collectAsState(initial = initialSnapshot)
-            BraunDashboardContent(snapshot = snapshot)
+            BentoDashboardContent(snapshot = snapshot)
         }
     }
 }
 
 @Composable
-private fun BraunDashboardContent(snapshot: WidgetStateSnapshot) {
+private fun BentoDashboardContent(snapshot: WidgetStateSnapshot) {
     val widgetSize = LocalSize.current
-    val availHeight = (widgetSize.height - 62.dp).coerceAtLeast(320.dp)
-    val row1Height = (availHeight * 0.21f).coerceAtLeast(90.dp)
-    val row2Height = (availHeight * 0.35f).coerceAtLeast(148.dp)
-    val showFanRow = row2Height >= 216.dp
-    val isCompactHeight = availHeight < 420.dp
+    val isCompactHeight = widgetSize.height < 450.dp
+    val isNarrowWidth = widgetSize.width < 325.dp
 
     val entities = snapshot.entities
-    val weatherEntity = entities[HaEntitiesConfig.WEATHER]
-        ?: entities[HaEntitiesConfig.WEATHER_FALLBACK_KEY]
-        ?: entities.values.firstOrNull { it.entityId.startsWith("weather.") }
-
     val powerEntity = entities[HaEntitiesConfig.POWER_WATTS]
     val voltageEntity = entities[HaEntitiesConfig.POWER_VOLTAGE]
     val currentEntity = entities[HaEntitiesConfig.POWER_CURRENT]
     val thresholdEntity = entities[HaEntitiesConfig.CURRENT_ALERT_THRESHOLD]
+    val termoEntity = entities[HaEntitiesConfig.TERMO_SWITCH]
     val gateSensor = entities[HaEntitiesConfig.GATE_SENSOR]
-
     val mideaUnits = HaEntitiesConfig.resolveMideaUnits(entities)
+
+    val rootPad = if (isCompactHeight) 7.dp else 9.dp
+    val sectionGap = if (isCompactHeight) 5.dp else 6.dp
+    val dinHeight = if (isCompactHeight) 78.dp else 92.dp
+    val mideaHeight = if (isCompactHeight) 118.dp else 136.dp
 
     Column(
         modifier = GlanceModifier
             .fillMaxSize()
-            .background(BraunWidgetColors.Canvas)
-            .cornerRadius(18.dp)
-            .padding(8.dp),
+            .background(ImageProvider(R.drawable.bg_widget_root))
+            .padding(rootPad),
     ) {
         TopStatusBar(snapshot = snapshot)
 
-        Spacer(GlanceModifier.height(6.dp))
+        Spacer(GlanceModifier.height(sectionGap))
 
-        Row(
+        MonitorDinCard(
+            power = powerEntity,
+            current = currentEntity,
+            voltage = voltageEntity,
+            threshold = thresholdEntity,
+            termo = termoEntity,
+            isCompact = isCompactHeight,
             modifier = GlanceModifier
                 .fillMaxWidth()
-                .height(row1Height),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            WeatherCard(
-                weather = weatherEntity,
-                modifier = GlanceModifier
-                    .defaultWeight()
-                    .fillMaxHeight(),
-            )
-            Spacer(GlanceModifier.width(6.dp))
-            MonitorDinCard(
-                power = powerEntity,
-                current = currentEntity,
-                voltage = voltageEntity,
-                threshold = thresholdEntity,
-                modifier = GlanceModifier
-                    .defaultWeight()
-                    .fillMaxHeight(),
-            )
-        }
+                .height(dinHeight),
+        )
 
-        Spacer(GlanceModifier.height(6.dp))
+        Spacer(GlanceModifier.height(sectionGap))
 
         MideaClimateCard(
             units = mideaUnits,
+            entities = entities,
             selectedZone = snapshot.selectedClimateZone,
-            showFanRow = showFanRow,
+            isCompact = isCompactHeight,
+            isNarrow = isNarrowWidth,
             modifier = GlanceModifier
                 .fillMaxWidth()
-                .height(row2Height),
+                .height(mideaHeight),
         )
 
-        Spacer(GlanceModifier.height(6.dp))
+        Spacer(GlanceModifier.height(sectionGap))
 
         ControlHogarCard(
             entities = entities,
             temperatureSensors = snapshot.temperatureSensors,
             gateSensor = gateSensor,
-            isCompactHeight = isCompactHeight,
+            isCompact = isCompactHeight,
+            isNarrow = isNarrowWidth,
             modifier = GlanceModifier
                 .fillMaxWidth()
                 .defaultWeight(),
@@ -177,39 +159,39 @@ private fun BraunDashboardContent(snapshot: WidgetStateSnapshot) {
 
 @Composable
 private fun TopStatusBar(snapshot: WidgetStateSnapshot) {
-    val context = LocalContext.current
     val dotColor = if (snapshot.isConnected) {
-        BraunWidgetColors.Green
+        BentoWidgetColors.Emerald
     } else {
-        BraunWidgetColors.AlertRed
+        BentoWidgetColors.AlertRed
     }
-    val channelLabel = if (snapshot.isConnected && snapshot.connectionType.isNotBlank()) {
-        snapshot.connectionType
-    } else {
-        "Sin conexión"
-    }
+    val channelLabel = resolveConnectionChannelLabel(snapshot)
     val timeLabel = formatUpdatedTime(snapshot.updatedAtMillis)
+    val statusText = if (snapshot.isConnected) {
+        "Home Assistant · $channelLabel · $timeLabel"
+    } else {
+        "Home Assistant · Sin conexión · $timeLabel"
+    }
 
     Row(
         modifier = GlanceModifier
             .fillMaxWidth()
-            .height(28.dp)
+            .height(24.dp)
             .padding(horizontal = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            modifier = GlanceModifier
-                .size(8.dp)
-                .background(dotColor)
-                .cornerRadius(4.dp),
-        ) {}
+        Image(
+            provider = ImageProvider(R.drawable.ic_dot),
+            contentDescription = null,
+            colorFilter = ColorFilter.tint(dotColor),
+            modifier = GlanceModifier.size(8.dp),
+        )
         Spacer(GlanceModifier.width(6.dp))
         Text(
-            text = "$channelLabel · $timeLabel",
+            text = statusText,
             style = TextStyle(
-                color = BraunWidgetColors.TextPrimary,
+                color = BentoWidgetColors.TextPrimary,
                 fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.Medium,
             ),
             maxLines = 1,
             modifier = GlanceModifier.defaultWeight(),
@@ -217,114 +199,18 @@ private fun TopStatusBar(snapshot: WidgetStateSnapshot) {
         Spacer(GlanceModifier.width(6.dp))
         Box(
             modifier = GlanceModifier
-                .background(BraunWidgetColors.AccentDark)
-                .cornerRadius(8.dp)
-                .clickable(actionStartActivity(CamerasActivity.createLaunchIntent(context)))
-                .padding(horizontal = 9.dp, vertical = 5.dp),
+                .size(24.dp)
+                .background(ImageProvider(R.drawable.bg_circle_btn))
+                .clickable(actionRunCallback<RefreshWidgetAction>()),
             contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = "Cámaras",
-                style = TextStyle(
-                    color = BraunWidgetColors.OnAccentDark,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                ),
-                maxLines = 1,
-            )
-        }
-        Spacer(GlanceModifier.width(5.dp))
-        Box(
-            modifier = GlanceModifier
-                .background(BraunWidgetColors.Inset)
-                .cornerRadius(8.dp)
-                .clickable(actionRunCallback<RefreshWidgetAction>())
-                .padding(horizontal = 9.dp, vertical = 5.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = "Refrescar",
-                style = TextStyle(
-                    color = BraunWidgetColors.TextPrimary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                ),
-                maxLines = 1,
-            )
-        }
-    }
-}
-
-@Composable
-private fun WeatherCard(
-    weather: EntityState?,
-    modifier: GlanceModifier = GlanceModifier,
-) {
-    val rawCondition = weather?.state?.lowercase()?.takeIf {
-        it.isNotBlank() && it != "unavailable" && it != "unknown"
-    }
-    val tempValue = weather?.attributes?.get("temperature")?.toDoubleOrNull()
-    val tempText = tempValue?.let { "${it.roundToInt()}°C" } ?: "--°C"
-    val conditionText = translateWeatherCondition(rawCondition)
-
-    val humidity = weather?.attributes?.get("humidity")?.toDoubleOrNull()?.roundToInt()
-    val windSpeed = weather?.attributes?.get("wind_speed")?.toDoubleOrNull()?.roundToInt()
-    val windUnit = weather?.attributes?.get("wind_speed_unit")?.trim()?.takeIf { it.isNotEmpty() } ?: "km/h"
-    val secondaryLine = buildString {
-        if (humidity != null) append("${humidity}%")
-        if (windSpeed != null) {
-            if (isNotEmpty()) append(" · ")
-            append("$windSpeed $windUnit")
-        }
-        if (isEmpty()) append("--% · -- $windUnit")
-    }
-
-    Column(
-        modifier = modifier
-            .background(BraunWidgetColors.Card)
-            .cornerRadius(14.dp)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Row(
-            modifier = GlanceModifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
         ) {
             Image(
-                provider = ImageProvider(weatherConditionDrawable(rawCondition)),
-                contentDescription = conditionText,
-                modifier = GlanceModifier.size(32.dp),
-            )
-            Spacer(GlanceModifier.width(6.dp))
-            Text(
-                text = tempText,
-                style = TextStyle(
-                    color = BraunWidgetColors.TextPrimary,
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                ),
-                maxLines = 1,
+                provider = ImageProvider(R.drawable.ic_refresh),
+                contentDescription = "Actualizar",
+                colorFilter = ColorFilter.tint(BentoWidgetColors.TextLightMuted),
+                modifier = GlanceModifier.size(13.dp),
             )
         }
-        Spacer(GlanceModifier.height(4.dp))
-        Text(
-            text = conditionText,
-            style = TextStyle(
-                color = BraunWidgetColors.TextPrimary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-            ),
-            maxLines = 1,
-        )
-        Spacer(GlanceModifier.height(2.dp))
-        Text(
-            text = secondaryLine,
-            style = TextStyle(
-                color = BraunWidgetColors.TextSecondary,
-                fontSize = 11.sp,
-            ),
-            maxLines = 1,
-        )
     }
 }
 
@@ -334,21 +220,21 @@ private fun MonitorDinCard(
     current: EntityState?,
     voltage: EntityState?,
     threshold: EntityState?,
+    termo: EntityState?,
+    isCompact: Boolean,
     modifier: GlanceModifier = GlanceModifier,
 ) {
-    val pRaw = power?.state?.lowercase().orEmpty()
-    val online = pRaw.isNotBlank() && pRaw != "unavailable" && pRaw != "unknown" && pRaw != "none"
+    val pRaw = power?.state?.trim()?.lowercase().orEmpty()
+    val online = isValidState(pRaw)
     val watts = if (online) pRaw.toDoubleOrNull()?.roundToInt() else null
 
-    val cRaw = current?.state?.lowercase().orEmpty()
-    val cValid = cRaw.isNotBlank() && cRaw != "unavailable" && cRaw != "unknown" && cRaw != "none"
-    val cNum = if (cValid) cRaw.toDoubleOrNull() else null
+    val cRaw = current?.state?.trim()?.lowercase().orEmpty()
+    val cNum = if (isValidState(cRaw)) cRaw.toDoubleOrNull() else null
     val cUnit = current?.attributes?.get("unit_of_measurement")?.trim()?.lowercase().orEmpty().ifEmpty { "ma" }
     val ampsValue = cNum?.let { if (cUnit == "ma") it / 1000.0 else it }
 
-    val vRaw = voltage?.state?.lowercase().orEmpty()
-    val vValid = vRaw.isNotBlank() && vRaw != "unavailable" && vRaw != "unknown" && vRaw != "none"
-    val volts = if (vValid) vRaw.toDoubleOrNull()?.roundToInt() else null
+    val vRaw = voltage?.state?.trim()?.lowercase().orEmpty()
+    val volts = if (isValidState(vRaw)) vRaw.toDoubleOrNull()?.roundToInt() else null
 
     val thresholdAmps = threshold?.state?.toDoubleOrNull() ?: HaEntitiesConfig.DEFAULT_CURRENT_ALERT_AMPS
     val isCurrentAlert = ampsValue != null && ampsValue >= thresholdAmps
@@ -362,122 +248,217 @@ private fun MonitorDinCard(
         isHigh -> "Alto"
         else -> "Normal"
     }
-    val pillBg = when {
-        !online -> BraunWidgetColors.Inset
-        isCurrentAlert || isOverload -> BraunWidgetColors.AlertRedBg
-        isHigh -> BraunWidgetColors.HeatOrangeBg
-        else -> BraunWidgetColors.Inset
+    @DrawableRes val statusBgRes = when {
+        !online -> R.drawable.bg_pill_neutral
+        isCurrentAlert || isOverload -> R.drawable.bg_pill_red_dark
+        isHigh -> R.drawable.bg_pill_amber_dark
+        else -> R.drawable.bg_pill_green_dark
     }
-    val pillFg = when {
-        !online -> BraunWidgetColors.TextSecondary
-        isCurrentAlert || isOverload -> BraunWidgetColors.AlertRed
-        isHigh -> BraunWidgetColors.HeatOrange
-        else -> BraunWidgetColors.Green
+    val statusFg = when {
+        !online -> BentoWidgetColors.TextSecondary
+        isCurrentAlert || isOverload -> BentoWidgetColors.AlertRed
+        isHigh -> BentoWidgetColors.Amber
+        else -> BentoWidgetColors.Emerald
     }
+
+    val isTermoOn = termo?.state?.trim().equals("on", ignoreCase = true)
+    val termoBgRes = if (isTermoOn) R.drawable.bg_termo_on else R.drawable.bg_termo_off
+    val termoChipBgRes = if (isTermoOn) R.drawable.bg_termo_chip_on else R.drawable.bg_termo_chip_off
+    val termoIconColor = if (isTermoOn) BentoWidgetColors.White else BentoWidgetColors.TextSecondary
+    val termoTextColor = if (isTermoOn) BentoWidgetColors.White else BentoWidgetColors.TextLightMuted
+    val termoChipTextColor = if (isTermoOn) BentoWidgetColors.White else BentoWidgetColors.TextSecondary
 
     val wattsText = watts?.let { "$it W" } ?: "-- W"
     val ampsText = ampsValue?.let { String.format(Locale.US, "%.2f A", it) } ?: "-- A"
     val voltsText = volts?.let { "$it V" } ?: "-- V"
+    val valueFontSize = if (isCompact) 14.sp else 16.sp
+    val labelFontSize = if (isCompact) 9.sp else 10.sp
 
     Column(
         modifier = modifier
-            .background(BraunWidgetColors.Card)
-            .cornerRadius(14.dp)
-            .padding(horizontal = 10.dp, vertical = 7.dp),
+            .background(ImageProvider(R.drawable.bg_card_dark))
+            .padding(horizontal = 9.dp, vertical = if (isCompact) 6.dp else 8.dp),
     ) {
         Row(
-            modifier = GlanceModifier.fillMaxWidth(),
+            modifier = GlanceModifier
+                .fillMaxWidth()
+                .height(if (isCompact) 22.dp else 25.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            Image(
+                provider = ImageProvider(R.drawable.ic_bolt),
+                contentDescription = null,
+                colorFilter = ColorFilter.tint(BentoWidgetColors.Emerald),
+                modifier = GlanceModifier.size(13.dp),
+            )
+            Spacer(GlanceModifier.width(4.dp))
             Text(
                 text = "MONITOR DIN",
                 style = TextStyle(
-                    color = BraunWidgetColors.TextPrimary,
+                    color = BentoWidgetColors.TextPrimary,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                 ),
                 maxLines = 1,
-                modifier = GlanceModifier.defaultWeight(),
             )
+            Spacer(GlanceModifier.width(5.dp))
             Box(
                 modifier = GlanceModifier
-                    .background(pillBg)
-                    .cornerRadius(8.dp)
+                    .background(ImageProvider(statusBgRes))
                     .padding(horizontal = 6.dp, vertical = 2.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = statusLabel,
                     style = TextStyle(
-                        color = pillFg,
+                        color = statusFg,
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Bold,
                     ),
                     maxLines = 1,
                 )
             }
+            Spacer(GlanceModifier.defaultWeight())
+            Row(
+                modifier = GlanceModifier
+                    .height(if (isCompact) 22.dp else 24.dp)
+                    .background(ImageProvider(termoBgRes))
+                    .clickable(
+                        actionRunCallback<ToggleTermoAction>(
+                            actionParametersOf(
+                                HaWidgetActionKeys.ENTITY_ID to HaEntitiesConfig.TERMO_SWITCH,
+                            ),
+                        ),
+                    )
+                    .padding(start = 7.dp, end = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Image(
+                    provider = ImageProvider(R.drawable.ic_heater),
+                    contentDescription = null,
+                    colorFilter = ColorFilter.tint(termoIconColor),
+                    modifier = GlanceModifier.size(12.dp),
+                )
+                Spacer(GlanceModifier.width(3.dp))
+                Text(
+                    text = "Termo",
+                    style = TextStyle(
+                        color = termoTextColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    maxLines = 1,
+                )
+                Spacer(GlanceModifier.width(5.dp))
+                Box(
+                    modifier = GlanceModifier
+                        .background(ImageProvider(termoChipBgRes))
+                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (isTermoOn) "ON" else "OFF",
+                        style = TextStyle(
+                            color = termoChipTextColor,
+                            fontSize = 8.sp,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        maxLines = 1,
+                    )
+                }
+            }
         }
 
-        Column(
+        Spacer(GlanceModifier.height(if (isCompact) 5.dp else 6.dp))
+
+        Row(
             modifier = GlanceModifier
                 .fillMaxWidth()
                 .defaultWeight(),
-            horizontalAlignment = Alignment.CenterHorizontally,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = wattsText,
-                style = TextStyle(
-                    color = BraunWidgetColors.TextPrimary,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    textAlign = TextAlign.Center,
-                ),
-                maxLines = 1,
-            )
-            Box(
+            DinMetricSubCard(
+                value = wattsText,
+                label = "Potencia",
+                valueColor = BentoWidgetColors.TextPrimary,
+                valueFontSize = valueFontSize,
+                labelFontSize = labelFontSize,
                 modifier = GlanceModifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 2.dp)
-                    .height(1.dp)
-                    .background(BraunWidgetColors.Divider),
-            ) {}
-            Text(
-                text = ampsText,
-                style = TextStyle(
-                    color = if (isCurrentAlert) BraunWidgetColors.AlertRed else BraunWidgetColors.TextPrimary,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    textAlign = TextAlign.Center,
-                ),
-                maxLines = 1,
+                    .defaultWeight()
+                    .fillMaxHeight(),
             )
-            Box(
+            Spacer(GlanceModifier.width(5.dp))
+            DinMetricSubCard(
+                value = ampsText,
+                label = "Corriente",
+                valueColor = if (isCurrentAlert) BentoWidgetColors.AlertRed else BentoWidgetColors.TextPrimary,
+                valueFontSize = valueFontSize,
+                labelFontSize = labelFontSize,
                 modifier = GlanceModifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 2.dp)
-                    .height(1.dp)
-                    .background(BraunWidgetColors.Divider),
-            ) {}
-            Text(
-                text = voltsText,
-                style = TextStyle(
-                    color = BraunWidgetColors.TextPrimary,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    textAlign = TextAlign.Center,
-                ),
-                maxLines = 1,
+                    .defaultWeight()
+                    .fillMaxHeight(),
+            )
+            Spacer(GlanceModifier.width(5.dp))
+            DinMetricSubCard(
+                value = voltsText,
+                label = "Voltaje",
+                valueColor = BentoWidgetColors.TextPrimary,
+                valueFontSize = valueFontSize,
+                labelFontSize = labelFontSize,
+                modifier = GlanceModifier
+                    .defaultWeight()
+                    .fillMaxHeight(),
             )
         }
     }
 }
 
 @Composable
+private fun DinMetricSubCard(
+    value: String,
+    label: String,
+    valueColor: ColorProvider,
+    valueFontSize: androidx.compose.ui.unit.TextUnit,
+    labelFontSize: androidx.compose.ui.unit.TextUnit,
+    modifier: GlanceModifier = GlanceModifier,
+) {
+    Column(
+        modifier = modifier
+            .background(ImageProvider(R.drawable.bg_subcard_dark))
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = value,
+            style = TextStyle(
+                color = valueColor,
+                fontSize = valueFontSize,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+            ),
+            maxLines = 1,
+        )
+        Text(
+            text = label,
+            style = TextStyle(
+                color = BentoWidgetColors.TextSecondary,
+                fontSize = labelFontSize,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.Center,
+            ),
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
 private fun MideaClimateCard(
     units: List<ResolvedClimateUnit>,
+    entities: Map<String, EntityState>,
     selectedZone: String,
-    showFanRow: Boolean,
+    isCompact: Boolean,
+    isNarrow: Boolean,
     modifier: GlanceModifier = GlanceModifier,
 ) {
     val onlineUnits = units.filter { it.exists }
@@ -492,6 +473,8 @@ private fun MideaClimateCard(
 
     val ambientValues = onlineUnits.mapNotNull { it.currentTemp }
     val avgAmbient = ambientValues.takeIf { it.isNotEmpty() }?.average()
+    val avgText = avgAmbient?.let { String.format(Locale.US, "%.1f°", it) } ?: "--°"
+    val summaryText = "${onUnits.size}/${units.size} ON · $avgText prom."
 
     val minTemp = onlineUnits.maxOfOrNull { it.minTemp } ?: 16.0
     val maxTemp = onlineUnits.minOfOrNull { it.maxTemp } ?: 30.0
@@ -510,7 +493,7 @@ private fun MideaClimateCard(
     } else if (onUnits.all { it.mode == onUnits.first().mode }) {
         onUnits.first().mode
     } else {
-        majorityValue(onUnits.map { it.mode }, listOf("heat", "cool", "auto")) ?: "cool"
+        majorityValue(onUnits.map { it.mode }, listOf("cool", "heat", "auto")) ?: "cool"
     }
 
     val fanPool = (onUnits.ifEmpty { onlineUnits }).map { it.fanMode }
@@ -525,65 +508,59 @@ private fun MideaClimateCard(
             ((it / selectedUnit.step).roundToInt() * selectedUnit.step).coerceIn(uMin, uMax)
         }
     }
-    val activeAmbientTemp = if (isMasterView) avgAmbient else selectedUnit.currentTemp
     val activeMode = if (isMasterView) masterMode else selectedUnit.mode
     val activeFan = (if (isMasterView) masterFan else selectedUnit.fanMode).lowercase()
     val isPowerOn = if (isMasterView) onUnits.isNotEmpty() else selectedUnit.isOn
 
-    val activeIsCool = activeMode == "cool"
-    val activeIsHeat = activeMode == "heat"
-    val activeIsAuto = activeMode == "auto"
     val activeIsOff = activeMode == "off" || !canControl
+    val activeIsCool = activeMode == "cool" && !activeIsOff
+    val activeIsHeat = activeMode == "heat" && !activeIsOff
+    val activeIsAuto = activeMode == "auto" && !activeIsOff
 
-    val modeLabel = when (activeMode) {
-        "cool" -> "Frío"
-        "heat" -> "Calor"
-        "auto" -> "Auto"
-        "off" -> "OFF"
-        else -> if (canControl) activeMode.replaceFirstChar { it.uppercase() } else "OFF"
+    val fanCheckUnits = if (isMasterView) onUnits else listOfNotNull(selectedUnit)
+    val fanIsOnePercent = fanCheckUnits.any { unit ->
+        val numId = HaEntitiesConfig.resolveMideaFanSpeedNumberId(unit.entityId, entities)
+        val numVal = numId?.let { entities[it]?.state?.trim()?.toDoubleOrNull() }
+        numVal != null && abs(numVal - 1.0) <= 0.05
     }
-    val statusBadgeText = if (isMasterView) {
-        if (onUnits.isEmpty()) "OFF" else "$modeLabel · ${onUnits.size}/${units.size}"
+    val fanIsLow = activeFan in LOW_FAN_MODES || fanIsOnePercent
+    val fanIsAuto = !fanIsOnePercent && activeFan == "auto"
+    val fanIsMedium = !fanIsOnePercent && (activeFan == "medium" || activeFan == "med")
+    val fanIsHigh = !fanIsOnePercent && activeFan == "high"
+
+    val indirectWindActive = if (isMasterView) {
+        onUnits.any { isUnitIndirectWindOn(it.entityId, entities) }
     } else {
-        modeLabel
-    }
-
-    val badgeBg = when {
-        activeIsOff -> BraunWidgetColors.Inset
-        activeIsCool -> BraunWidgetColors.CoolBlueBg
-        activeIsHeat -> BraunWidgetColors.HeatOrangeBg
-        activeIsAuto -> BraunWidgetColors.AutoAmberBg
-        else -> BraunWidgetColors.Inset
-    }
-    val badgeFg = when {
-        activeIsOff -> BraunWidgetColors.TextSecondary
-        activeIsCool -> BraunWidgetColors.CoolBlue
-        activeIsHeat -> BraunWidgetColors.HeatOrange
-        activeIsAuto -> BraunWidgetColors.AutoAmber
-        else -> BraunWidgetColors.Green
+        selectedUnit.isOn && isUnitIndirectWindOn(selectedUnit.entityId, entities)
     }
 
     val targetStr = activeTargetTemp?.let { formatTempCompact(it) } ?: "--°"
-    val ambientStr = activeAmbientTemp?.let { String.format(Locale.US, "%.1f°", it) } ?: "--°"
-    val targetSubLabel = if (isMasterView) "MAESTRO" else selectedUnit.label.uppercase(Locale.getDefault())
-    val ambientHeading = if (isMasterView) "PROM. AMBIENTE" else "AMBIENTE"
     val zoneParam = if (isMasterView) HaEntitiesConfig.CLIMATE_ZONE_ALL else selectedUnit.entityId
+    val rowGap = if (isCompact) 4.dp else 5.dp
 
     Column(
         modifier = modifier
-            .background(BraunWidgetColors.Card)
-            .cornerRadius(14.dp)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .background(ImageProvider(R.drawable.bg_card_dark))
+            .padding(horizontal = 9.dp, vertical = if (isCompact) 6.dp else 8.dp),
     ) {
-        // Header row
+        // Header
         Row(
-            modifier = GlanceModifier.fillMaxWidth(),
+            modifier = GlanceModifier
+                .fillMaxWidth()
+                .height(if (isCompact) 18.dp else 20.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            Image(
+                provider = ImageProvider(R.drawable.ic_ac),
+                contentDescription = null,
+                colorFilter = ColorFilter.tint(BentoWidgetColors.Cyan),
+                modifier = GlanceModifier.size(13.dp),
+            )
+            Spacer(GlanceModifier.width(4.dp))
             Text(
                 text = "CLIMA · MIDEA",
                 style = TextStyle(
-                    color = BraunWidgetColors.TextPrimary,
+                    color = BentoWidgetColors.TextPrimary,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                 ),
@@ -592,89 +569,119 @@ private fun MideaClimateCard(
             )
             Box(
                 modifier = GlanceModifier
-                    .background(badgeBg)
-                    .cornerRadius(8.dp)
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                    .background(ImageProvider(R.drawable.bg_pill_neutral))
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = statusBadgeText,
+                    text = summaryText,
                     style = TextStyle(
-                        color = badgeFg,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
+                        color = BentoWidgetColors.TextLightMuted,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Medium,
                     ),
                     maxLines = 1,
                 )
             }
         }
 
-        // Center row: target temp + ambient avg + +/- touch buttons
+        Spacer(GlanceModifier.height(rowGap))
+
+        // Row 1: Zone selector (6 balanced chips in 1 line)
         Row(
             modifier = GlanceModifier
                 .fillMaxWidth()
-                .defaultWeight(),
+                .height(if (isCompact) 22.dp else 25.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(
-                modifier = GlanceModifier.defaultWeight(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = targetStr,
-                    style = TextStyle(
-                        color = if (activeIsOff) BraunWidgetColors.TextSecondary else badgeFg,
-                        fontSize = 27.sp,
-                        fontWeight = FontWeight.Bold,
-                    ),
-                    maxLines = 1,
-                )
-                Text(
-                    text = targetSubLabel,
-                    style = TextStyle(
-                        color = BraunWidgetColors.TextSecondary,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                    ),
-                    maxLines = 1,
-                )
-            }
-
-            Column(
-                modifier = GlanceModifier.defaultWeight(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = ambientHeading,
-                    style = TextStyle(
-                        color = BraunWidgetColors.TextSecondary,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                    ),
-                    maxLines = 1,
-                )
-                Text(
-                    text = ambientStr,
-                    style = TextStyle(
-                        color = BraunWidgetColors.TextPrimary,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                    ),
-                    maxLines = 1,
+            ZoneChip(
+                label = "Todos",
+                isSelected = isMasterView,
+                isOn = onUnits.isNotEmpty(),
+                zoneKey = HaEntitiesConfig.CLIMATE_ZONE_ALL,
+                isNarrow = isNarrow,
+                modifier = GlanceModifier
+                    .defaultWeight()
+                    .fillMaxHeight(),
+            )
+            units.take(5).forEach { unit ->
+                Spacer(GlanceModifier.width(3.dp))
+                ZoneChip(
+                    label = unit.label,
+                    isSelected = selectedUnit?.entityId == unit.entityId,
+                    isOn = unit.isOn,
+                    zoneKey = unit.entityId,
+                    isNarrow = isNarrow,
+                    modifier = GlanceModifier
+                        .defaultWeight()
+                        .fillMaxHeight(),
                 )
             }
+        }
 
+        Spacer(GlanceModifier.height(rowGap))
+
+        // Row 2: Mode segmented control + stepper + ON/OFF pill
+        Row(
+            modifier = GlanceModifier
+                .fillMaxWidth()
+                .height(if (isCompact) 28.dp else 31.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Row(
+                modifier = GlanceModifier
+                    .defaultWeight()
+                    .fillMaxHeight()
+                    .background(ImageProvider(R.drawable.bg_segmented_track))
+                    .padding(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                HvacSegmentButton(
+                    label = "Frío",
+                    isActive = activeIsCool,
+                    activeBgRes = R.drawable.bg_segment_cyan,
+                    mode = "cool",
+                    zone = zoneParam,
+                    isNarrow = isNarrow,
+                    modifier = GlanceModifier
+                        .defaultWeight()
+                        .fillMaxHeight(),
+                )
+                HvacSegmentButton(
+                    label = "Calor",
+                    isActive = activeIsHeat,
+                    activeBgRes = R.drawable.bg_segment_orange,
+                    mode = "heat",
+                    zone = zoneParam,
+                    isNarrow = isNarrow,
+                    modifier = GlanceModifier
+                        .defaultWeight()
+                        .fillMaxHeight(),
+                )
+                HvacSegmentButton(
+                    label = "Auto",
+                    isActive = activeIsAuto,
+                    activeBgRes = R.drawable.bg_segment_amber,
+                    mode = "auto",
+                    zone = zoneParam,
+                    isNarrow = isNarrow,
+                    modifier = GlanceModifier
+                        .defaultWeight()
+                        .fillMaxHeight(),
+                )
+            }
+
+            Spacer(GlanceModifier.width(5.dp))
+
+            // Compact stepper (-) XX° (+)
+            Row(
+                modifier = GlanceModifier.fillMaxHeight(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(
                     modifier = GlanceModifier
-                        .width(40.dp)
-                        .height(34.dp)
-                        .background(BraunWidgetColors.Inset)
-                        .cornerRadius(10.dp)
+                        .size(if (isCompact) 24.dp else 26.dp)
+                        .background(ImageProvider(R.drawable.bg_circle_btn))
                         .clickable(
                             actionRunCallback<ClimateTempDeltaAction>(
                                 actionParametersOf(
@@ -688,21 +695,29 @@ private fun MideaClimateCard(
                     Text(
                         text = "−",
                         style = TextStyle(
-                            color = BraunWidgetColors.TextPrimary,
-                            fontSize = 16.sp,
+                            color = BentoWidgetColors.TextPrimary,
+                            fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
                             textAlign = TextAlign.Center,
                         ),
                         maxLines = 1,
                     )
                 }
-                Spacer(GlanceModifier.width(6.dp))
+                Text(
+                    text = targetStr,
+                    style = TextStyle(
+                        color = BentoWidgetColors.TextPrimary,
+                        fontSize = if (isCompact) 14.sp else 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                    ),
+                    maxLines = 1,
+                    modifier = GlanceModifier.width(if (isNarrow) 34.dp else 38.dp),
+                )
                 Box(
                     modifier = GlanceModifier
-                        .width(40.dp)
-                        .height(34.dp)
-                        .background(BraunWidgetColors.Inset)
-                        .cornerRadius(10.dp)
+                        .size(if (isCompact) 24.dp else 26.dp)
+                        .background(ImageProvider(R.drawable.bg_circle_btn))
                         .clickable(
                             actionRunCallback<ClimateTempDeltaAction>(
                                 actionParametersOf(
@@ -716,8 +731,8 @@ private fun MideaClimateCard(
                     Text(
                         text = "+",
                         style = TextStyle(
-                            color = BraunWidgetColors.TextPrimary,
-                            fontSize = 16.sp,
+                            color = BentoWidgetColors.TextPrimary,
+                            fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
                             textAlign = TextAlign.Center,
                         ),
@@ -725,275 +740,162 @@ private fun MideaClimateCard(
                     )
                 }
             }
-        }
 
-        // Zone selector (2 compact rows x 3 pills)
-        Column(modifier = GlanceModifier.fillMaxWidth()) {
-            val masterDot = modeDotColor(masterMode, onUnits.isNotEmpty())
-            val unit0 = units[0]
-            val unit1 = units[1]
-            val unit2 = units[2]
-            val unit3 = units[3]
-            val unit4 = units[4]
+            Spacer(GlanceModifier.width(5.dp))
 
-            Row(
-                modifier = GlanceModifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+            Box(
+                modifier = GlanceModifier
+                    .width(if (isNarrow) 38.dp else 44.dp)
+                    .fillMaxHeight()
+                    .background(
+                        ImageProvider(
+                            if (isPowerOn) R.drawable.bg_pill_on_green else R.drawable.bg_termo_off,
+                        ),
+                    )
+                    .clickable(
+                        actionRunCallback<ClimateToggleAction>(
+                            actionParametersOf(HaWidgetActionKeys.CLIMATE_ZONE to zoneParam),
+                        ),
+                    ),
+                contentAlignment = Alignment.Center,
             ) {
-                ZonePillButton(
-                    label = "Todos",
-                    trailingText = "${onUnits.size}/${units.size}",
-                    isSelected = isMasterView,
-                    dotColor = masterDot,
-                    zoneKey = HaEntitiesConfig.CLIMATE_ZONE_ALL,
-                    modifier = GlanceModifier.defaultWeight(),
-                )
-                Spacer(GlanceModifier.width(4.dp))
-                ZoneUnitPill(
-                    unit = unit0,
-                    isSelected = selectedUnit?.entityId == unit0.entityId,
-                    modifier = GlanceModifier.defaultWeight(),
-                )
-                Spacer(GlanceModifier.width(4.dp))
-                ZoneUnitPill(
-                    unit = unit1,
-                    isSelected = selectedUnit?.entityId == unit1.entityId,
-                    modifier = GlanceModifier.defaultWeight(),
-                )
-            }
-
-            Spacer(GlanceModifier.height(4.dp))
-
-            Row(
-                modifier = GlanceModifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                ZoneUnitPill(
-                    unit = unit2,
-                    isSelected = selectedUnit?.entityId == unit2.entityId,
-                    modifier = GlanceModifier.defaultWeight(),
-                )
-                Spacer(GlanceModifier.width(4.dp))
-                ZoneUnitPill(
-                    unit = unit3,
-                    isSelected = selectedUnit?.entityId == unit3.entityId,
-                    modifier = GlanceModifier.defaultWeight(),
-                )
-                Spacer(GlanceModifier.width(4.dp))
-                ZoneUnitPill(
-                    unit = unit4,
-                    isSelected = selectedUnit?.entityId == unit4.entityId,
-                    modifier = GlanceModifier.defaultWeight(),
+                Text(
+                    text = if (isPowerOn) "ON" else "OFF",
+                    style = TextStyle(
+                        color = if (isPowerOn) BentoWidgetColors.White else BentoWidgetColors.TextSecondary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                    ),
+                    maxLines = 1,
                 )
             }
         }
 
-        Spacer(GlanceModifier.height(6.dp))
+        Spacer(GlanceModifier.height(rowGap))
 
-        // Action row (Frío, Calor, Auto, ON/OFF) + optional Fan row
-        Column(modifier = GlanceModifier.fillMaxWidth()) {
+        // Row 3: Fan speed segmented control + indirect wind indicator
+        Row(
+            modifier = GlanceModifier
+                .fillMaxWidth()
+                .height(if (isCompact) 23.dp else 26.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Row(
-                modifier = GlanceModifier.fillMaxWidth(),
+                modifier = GlanceModifier
+                    .defaultWeight()
+                    .fillMaxHeight()
+                    .background(ImageProvider(R.drawable.bg_segmented_track))
+                    .padding(2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                HvacModeButton(
-                    label = "Frío",
-                    isActive = activeIsCool && !activeIsOff,
-                    activeBg = BraunWidgetColors.CoolBlue,
-                    mode = "cool",
-                    zone = zoneParam,
-                    modifier = GlanceModifier.defaultWeight(),
-                )
-                Spacer(GlanceModifier.width(5.dp))
-                HvacModeButton(
-                    label = "Calor",
-                    isActive = activeIsHeat && !activeIsOff,
-                    activeBg = BraunWidgetColors.HeatOrange,
-                    mode = "heat",
-                    zone = zoneParam,
-                    modifier = GlanceModifier.defaultWeight(),
-                )
-                Spacer(GlanceModifier.width(5.dp))
-                HvacModeButton(
+                FanSegmentButton(
                     label = "Auto",
-                    isActive = activeIsAuto && !activeIsOff,
-                    activeBg = BraunWidgetColors.AutoAmber,
-                    mode = "auto",
+                    fanMode = "auto",
+                    isActive = fanIsAuto,
                     zone = zoneParam,
-                    modifier = GlanceModifier.defaultWeight(),
-                )
-                Spacer(GlanceModifier.width(5.dp))
-                Box(
+                    isNarrow = isNarrow,
                     modifier = GlanceModifier
                         .defaultWeight()
-                        .height(32.dp)
-                        .background(if (isPowerOn) BraunWidgetColors.Green else BraunWidgetColors.Inset)
-                        .cornerRadius(8.dp)
-                        .clickable(
-                            actionRunCallback<ClimateToggleAction>(
-                                actionParametersOf(HaWidgetActionKeys.CLIMATE_ZONE to zoneParam),
-                            ),
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = if (isPowerOn) "ON" else "OFF",
-                        style = TextStyle(
-                            color = if (isPowerOn) BraunWidgetColors.White else BraunWidgetColors.TextSecondary,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            textAlign = TextAlign.Center,
-                        ),
-                        maxLines = 1,
-                    )
-                }
+                        .fillMaxHeight(),
+                )
+                FanSegmentButton(
+                    label = "Bajo 1%",
+                    fanMode = "low",
+                    isActive = fanIsLow,
+                    zone = zoneParam,
+                    isNarrow = isNarrow,
+                    modifier = GlanceModifier
+                        .defaultWeight()
+                        .fillMaxHeight(),
+                )
+                FanSegmentButton(
+                    label = "Medio",
+                    fanMode = "medium",
+                    isActive = fanIsMedium,
+                    zone = zoneParam,
+                    isNarrow = isNarrow,
+                    modifier = GlanceModifier
+                        .defaultWeight()
+                        .fillMaxHeight(),
+                )
+                FanSegmentButton(
+                    label = "Alto",
+                    fanMode = "high",
+                    isActive = fanIsHigh,
+                    zone = zoneParam,
+                    isNarrow = isNarrow,
+                    modifier = GlanceModifier
+                        .defaultWeight()
+                        .fillMaxHeight(),
+                )
             }
 
-            if (showFanRow) {
-                Spacer(GlanceModifier.height(4.dp))
-                Row(
-                    modifier = GlanceModifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    FanSpeedButton(
-                        label = "Auto",
-                        fanMode = "auto",
-                        isActive = activeFan == "auto",
-                        zone = zoneParam,
-                        modifier = GlanceModifier.defaultWeight(),
-                    )
-                    Spacer(GlanceModifier.width(4.dp))
-                    FanSpeedButton(
-                        label = "Bajo",
-                        fanMode = "low",
-                        isActive = activeFan == "low",
-                        zone = zoneParam,
-                        modifier = GlanceModifier.defaultWeight(),
-                    )
-                    Spacer(GlanceModifier.width(4.dp))
-                    FanSpeedButton(
-                        label = "Medio",
-                        fanMode = "medium",
-                        isActive = activeFan == "medium",
-                        zone = zoneParam,
-                        modifier = GlanceModifier.defaultWeight(),
-                    )
-                    Spacer(GlanceModifier.width(4.dp))
-                    FanSpeedButton(
-                        label = "Alto",
-                        fanMode = "high",
-                        isActive = activeFan == "high",
-                        zone = zoneParam,
-                        modifier = GlanceModifier.defaultWeight(),
-                    )
-                }
+            Spacer(GlanceModifier.width(5.dp))
+
+            Box(
+                modifier = GlanceModifier
+                    .width(28.dp)
+                    .fillMaxHeight()
+                    .background(
+                        ImageProvider(
+                            if (indirectWindActive) R.drawable.bg_wind_active else R.drawable.bg_subcard_dark,
+                        ),
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Image(
+                    provider = ImageProvider(R.drawable.ic_wind),
+                    contentDescription = "Viento indirecto",
+                    colorFilter = ColorFilter.tint(
+                        if (indirectWindActive) BentoWidgetColors.Cyan else BentoWidgetColors.IconMuted,
+                    ),
+                    modifier = GlanceModifier.size(14.dp),
+                )
             }
         }
     }
 }
 
 @Composable
-private fun ZoneUnitPill(
-    unit: ResolvedClimateUnit,
-    isSelected: Boolean,
-    modifier: GlanceModifier = GlanceModifier,
-) {
-    val tempLabel = unit.currentTemp?.let { "${it.roundToInt()}°" } ?: "--°"
-    ZonePillButton(
-        label = unit.label,
-        trailingText = tempLabel,
-        isSelected = isSelected,
-        dotColor = modeDotColor(unit.mode, unit.isOn),
-        zoneKey = unit.entityId,
-        modifier = modifier,
-    )
-}
-
-@Composable
-private fun ZonePillButton(
+private fun ZoneChip(
     label: String,
-    trailingText: String,
     isSelected: Boolean,
-    dotColor: ColorProvider,
+    isOn: Boolean,
     zoneKey: String,
+    isNarrow: Boolean,
     modifier: GlanceModifier = GlanceModifier,
 ) {
-    val bg = if (isSelected) BraunWidgetColors.AccentDark else BraunWidgetColors.Inset
-    val fg = if (isSelected) BraunWidgetColors.OnAccentDark else BraunWidgetColors.TextPrimary
-    val subFg = if (isSelected) BraunWidgetColors.OnAccentDark else BraunWidgetColors.TextSecondary
+    val bgRes = if (isSelected) R.drawable.bg_zone_chip_selected else R.drawable.bg_zone_chip
+    val fg = if (isSelected) BentoWidgetColors.TextPrimary else BentoWidgetColors.TextLightMuted
 
     Row(
         modifier = modifier
-            .height(26.dp)
-            .background(bg)
-            .cornerRadius(7.dp)
+            .background(ImageProvider(bgRes))
             .clickable(
                 actionRunCallback<SelectClimateZoneAction>(
                     actionParametersOf(HaWidgetActionKeys.CLIMATE_ZONE to zoneKey),
                 ),
             )
-            .padding(horizontal = 6.dp),
+            .padding(horizontal = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Box(
-            modifier = GlanceModifier
-                .size(6.dp)
-                .background(dotColor)
-                .cornerRadius(3.dp),
-        ) {}
-        Spacer(GlanceModifier.width(4.dp))
+        if (isOn) {
+            Image(
+                provider = ImageProvider(R.drawable.ic_dot),
+                contentDescription = null,
+                colorFilter = ColorFilter.tint(BentoWidgetColors.Cyan),
+                modifier = GlanceModifier.size(4.dp),
+            )
+            Spacer(GlanceModifier.width(2.dp))
+        }
         Text(
             text = label,
             style = TextStyle(
                 color = fg,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-            ),
-            maxLines = 1,
-            modifier = GlanceModifier.defaultWeight(),
-        )
-        Text(
-            text = trailingText,
-            style = TextStyle(
-                color = subFg,
-                fontSize = 9.sp,
-                fontWeight = FontWeight.Medium,
-            ),
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
-private fun HvacModeButton(
-    label: String,
-    isActive: Boolean,
-    activeBg: ColorProvider,
-    mode: String,
-    zone: String,
-    modifier: GlanceModifier = GlanceModifier,
-) {
-    Box(
-        modifier = modifier
-            .height(32.dp)
-            .background(if (isActive) activeBg else BraunWidgetColors.Inset)
-            .cornerRadius(8.dp)
-            .clickable(
-                actionRunCallback<ClimateSetModeAction>(
-                    actionParametersOf(
-                        HaWidgetActionKeys.CLIMATE_ZONE to zone,
-                        HaWidgetActionKeys.HVAC_MODE to mode,
-                    ),
-                ),
-            ),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            style = TextStyle(
-                color = if (isActive) BraunWidgetColors.White else BraunWidgetColors.TextSecondary,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
+                fontSize = if (isNarrow) 8.5.sp else 9.5.sp,
+                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                 textAlign = TextAlign.Center,
             ),
             maxLines = 1,
@@ -1002,34 +904,75 @@ private fun HvacModeButton(
 }
 
 @Composable
-private fun FanSpeedButton(
+private fun HvacSegmentButton(
     label: String,
-    fanMode: String,
     isActive: Boolean,
+    @DrawableRes activeBgRes: Int,
+    mode: String,
     zone: String,
+    isNarrow: Boolean,
     modifier: GlanceModifier = GlanceModifier,
 ) {
+    val baseModifier = if (isActive) {
+        modifier.background(ImageProvider(activeBgRes))
+    } else {
+        modifier
+    }
     Box(
-        modifier = modifier
-            .height(25.dp)
-            .background(if (isActive) BraunWidgetColors.AccentDark else BraunWidgetColors.Inset)
-            .cornerRadius(6.dp)
-            .clickable(
-                actionRunCallback<ClimateSetFanAction>(
-                    actionParametersOf(
-                        HaWidgetActionKeys.CLIMATE_ZONE to zone,
-                        HaWidgetActionKeys.FAN_MODE to fanMode,
-                    ),
+        modifier = baseModifier.clickable(
+            actionRunCallback<ClimateSetModeAction>(
+                actionParametersOf(
+                    HaWidgetActionKeys.CLIMATE_ZONE to zone,
+                    HaWidgetActionKeys.HVAC_MODE to mode,
                 ),
             ),
+        ),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
             style = TextStyle(
-                color = if (isActive) BraunWidgetColors.OnAccentDark else BraunWidgetColors.TextSecondary,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
+                color = if (isActive) BentoWidgetColors.White else BentoWidgetColors.TextSecondary,
+                fontSize = if (isNarrow) 9.sp else 10.sp,
+                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+                textAlign = TextAlign.Center,
+            ),
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun FanSegmentButton(
+    label: String,
+    fanMode: String,
+    isActive: Boolean,
+    zone: String,
+    isNarrow: Boolean,
+    modifier: GlanceModifier = GlanceModifier,
+) {
+    val baseModifier = if (isActive) {
+        modifier.background(ImageProvider(R.drawable.bg_segment_cyan))
+    } else {
+        modifier
+    }
+    Box(
+        modifier = baseModifier.clickable(
+            actionRunCallback<ClimateSetFanAction>(
+                actionParametersOf(
+                    HaWidgetActionKeys.CLIMATE_ZONE to zone,
+                    HaWidgetActionKeys.FAN_MODE to fanMode,
+                ),
+            ),
+        ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = TextStyle(
+                color = if (isActive) BentoWidgetColors.White else BentoWidgetColors.TextSecondary,
+                fontSize = if (isNarrow) 8.5.sp else 9.5.sp,
+                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
                 textAlign = TextAlign.Center,
             ),
             maxLines = 1,
@@ -1042,217 +985,208 @@ private fun ControlHogarCard(
     entities: Map<String, EntityState>,
     temperatureSensors: List<ResolvedTemperatureSensor>,
     gateSensor: EntityState?,
-    isCompactHeight: Boolean,
+    isCompact: Boolean,
+    isNarrow: Boolean,
     modifier: GlanceModifier = GlanceModifier,
 ) {
     val lightIds = HaEntitiesConfig.LIGHT_ENTITY_IDS
     val activeLightsCount = lightIds.count {
-        entities[it]?.state.equals("on", ignoreCase = true)
+        entities[it]?.state?.trim().equals("on", ignoreCase = true)
     }
 
-    val gateRaw = gateSensor?.state?.trim()?.lowercase().orEmpty()
-    val isGateUnavail = gateRaw.isBlank() ||
-        gateRaw == "unavailable" ||
-        gateRaw == "unknown" ||
-        gateRaw == "none"
-    val isGateOpen = !isGateUnavail && (
-        gateRaw == "on" ||
-            gateRaw == "open" ||
-            gateRaw == "opening" ||
-            gateRaw == "closing"
+    val sensorsPadded = (0 until 5).map { idx ->
+        temperatureSensors.getOrNull(idx) ?: HaEntitiesConfig.TEMPERATURE_SENSORS.getOrNull(idx)?.let { cfg ->
+            ResolvedTemperatureSensor(
+                entityId = cfg.entityId,
+                shortLabel = cfg.shortLabel,
+                temperature = null,
+            )
+        } ?: ResolvedTemperatureSensor(
+            entityId = "sensor.placeholder_$idx",
+            shortLabel = "--",
+            temperature = null,
         )
+    }
 
-    val gateLabel = when {
-        isGateUnavail -> "Portón · Sin señal"
-        isGateOpen -> "Portón · Abierto"
-        else -> "Portón · Cerrado"
-    }
-    val gateBg = if (isGateOpen) BraunWidgetColors.HeatOrange else BraunWidgetColors.Inset
-    val gateFg = if (isGateOpen) BraunWidgetColors.White else BraunWidgetColors.TextPrimary
-    val gateDot = when {
-        isGateUnavail -> BraunWidgetColors.TextSecondary
-        isGateOpen -> BraunWidgetColors.White
-        else -> BraunWidgetColors.Green
-    }
-    val gateButtonHeight = if (isCompactHeight) 32.dp else 36.dp
+    val rowGap = if (isCompact) 4.dp else 5.dp
 
     Column(
         modifier = modifier
-            .background(BraunWidgetColors.Card)
-            .cornerRadius(14.dp)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .background(ImageProvider(R.drawable.bg_card_dark))
+            .padding(horizontal = 9.dp, vertical = if (isCompact) 6.dp else 8.dp),
     ) {
-        // Header row
+        // Header
         Row(
-            modifier = GlanceModifier.fillMaxWidth(),
+            modifier = GlanceModifier
+                .fillMaxWidth()
+                .height(if (isCompact) 18.dp else 20.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            Image(
+                provider = ImageProvider(R.drawable.ic_home_switch),
+                contentDescription = null,
+                colorFilter = ColorFilter.tint(BentoWidgetColors.Amber),
+                modifier = GlanceModifier.size(13.dp),
+            )
+            Spacer(GlanceModifier.width(4.dp))
             Text(
                 text = "CONTROL HOGAR",
                 style = TextStyle(
-                    color = BraunWidgetColors.TextPrimary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                ),
-                maxLines = 1,
-            )
-            Spacer(GlanceModifier.width(6.dp))
-            Text(
-                text = "$activeLightsCount/${lightIds.size}",
-                style = TextStyle(
-                    color = BraunWidgetColors.TextSecondary,
+                    color = BentoWidgetColors.TextPrimary,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                 ),
                 maxLines = 1,
                 modifier = GlanceModifier.defaultWeight(),
             )
-            if (activeLightsCount > 0) {
-                Box(
-                    modifier = GlanceModifier
-                        .background(BraunWidgetColors.AccentDark)
-                        .cornerRadius(8.dp)
-                        .clickable(actionRunCallback<TurnOffAllLightsAction>())
-                        .padding(horizontal = 8.dp, vertical = 2.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Apagar",
-                        style = TextStyle(
-                            color = BraunWidgetColors.OnAccentDark,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold,
-                        ),
-                        maxLines = 1,
-                    )
-                }
+            Box(
+                modifier = GlanceModifier
+                    .background(ImageProvider(R.drawable.bg_pill_neutral))
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "$activeLightsCount/${lightIds.size}",
+                    style = TextStyle(
+                        color = if (activeLightsCount > 0) BentoWidgetColors.Amber else BentoWidgetColors.TextLightMuted,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    maxLines = 1,
+                )
             }
         }
 
-        Spacer(GlanceModifier.height(4.dp))
+        Spacer(GlanceModifier.height(rowGap))
 
-        // Vertical 50/50 split: 4 lights (left) | 5 temperature sensors (right)
+        // Lights 2x2 grid
         Row(
             modifier = GlanceModifier
                 .fillMaxWidth()
                 .defaultWeight(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(
+            LightTileButton(
+                entityId = lightIds[0],
+                label = resolveLightDisplayLabel(lightIds[0]),
+                isOn = entities[lightIds[0]]?.state?.trim().equals("on", ignoreCase = true),
+                isNarrow = isNarrow,
                 modifier = GlanceModifier
                     .defaultWeight()
                     .fillMaxHeight(),
-            ) {
-                lightIds.forEachIndexed { index, entityId ->
-                    if (index > 0) {
-                        Spacer(GlanceModifier.height(3.dp))
-                    }
-                    LightTileButton(
-                        entityId = entityId,
-                        label = HaEntitiesConfig.resolveLightLabel(entityId),
-                        isOn = entities[entityId]?.state.equals("on", ignoreCase = true),
-                        modifier = GlanceModifier
-                            .fillMaxWidth()
-                            .defaultWeight(),
-                    )
-                }
-            }
-
-            Spacer(GlanceModifier.width(6.dp))
-
-            AmbientTempSensorsColumn(
-                sensors = temperatureSensors,
+            )
+            Spacer(GlanceModifier.width(5.dp))
+            LightTileButton(
+                entityId = lightIds[1],
+                label = resolveLightDisplayLabel(lightIds[1]),
+                isOn = entities[lightIds[1]]?.state?.trim().equals("on", ignoreCase = true),
+                isNarrow = isNarrow,
                 modifier = GlanceModifier
                     .defaultWeight()
                     .fillMaxHeight(),
             )
         }
 
-        Spacer(GlanceModifier.height(if (isCompactHeight) 4.dp else 5.dp))
+        Spacer(GlanceModifier.height(rowGap))
 
-        // Proportionate full-width Portón button
         Row(
             modifier = GlanceModifier
                 .fillMaxWidth()
-                .height(gateButtonHeight)
-                .background(gateBg)
-                .cornerRadius(9.dp)
-                .clickable(
-                    actionRunCallback<TriggerGateAction>(
-                        actionParametersOf(HaWidgetActionKeys.ENTITY_ID to HaEntitiesConfig.GATE_SWITCH),
-                    ),
-                )
-                .padding(horizontal = 12.dp),
+                .defaultWeight(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Box(
+            LightTileButton(
+                entityId = lightIds[2],
+                label = resolveLightDisplayLabel(lightIds[2]),
+                isOn = entities[lightIds[2]]?.state?.trim().equals("on", ignoreCase = true),
+                isNarrow = isNarrow,
                 modifier = GlanceModifier
-                    .size(7.dp)
-                    .background(gateDot)
-                    .cornerRadius(4.dp),
-            ) {}
-            Spacer(GlanceModifier.width(6.dp))
-            Text(
-                text = gateLabel,
-                style = TextStyle(
-                    color = gateFg,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    textAlign = TextAlign.Center,
-                ),
-                maxLines = 1,
+                    .defaultWeight()
+                    .fillMaxHeight(),
+            )
+            Spacer(GlanceModifier.width(5.dp))
+            LightTileButton(
+                entityId = lightIds[3],
+                label = resolveLightDisplayLabel(lightIds[3]),
+                isOn = entities[lightIds[3]]?.state?.trim().equals("on", ignoreCase = true),
+                isNarrow = isNarrow,
+                modifier = GlanceModifier
+                    .defaultWeight()
+                    .fillMaxHeight(),
             )
         }
-    }
-}
 
-@Composable
-private fun AmbientTempSensorsColumn(
-    sensors: List<ResolvedTemperatureSensor>,
-    modifier: GlanceModifier = GlanceModifier,
-) {
-    Column(
-        modifier = modifier
-            .background(BraunWidgetColors.SensorTrayBg)
-            .cornerRadius(10.dp)
-            .padding(4.dp),
-    ) {
-        sensors.take(5).forEachIndexed { index, sensor ->
-            if (index > 0) {
-                Spacer(GlanceModifier.height(2.dp))
-            }
-            val tempText = sensor.temperature?.let { String.format(Locale.US, "%.1f°", it) } ?: "--°"
-            Row(
+        Spacer(GlanceModifier.height(if (isCompact) 5.dp else 6.dp))
+
+        // 3x2 grid: 5 temperature sensors + Portón in bottom-right cell (equal height & width)
+        Row(
+            modifier = GlanceModifier
+                .fillMaxWidth()
+                .defaultWeight(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TemperatureSensorCell(
+                sensor = sensorsPadded[0],
+                isCompact = isCompact,
+                isNarrow = isNarrow,
                 modifier = GlanceModifier
-                    .fillMaxWidth()
                     .defaultWeight()
-                    .background(BraunWidgetColors.SensorChipBg)
-                    .cornerRadius(6.dp)
-                    .padding(horizontal = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = sensor.shortLabel,
-                    style = TextStyle(
-                        color = BraunWidgetColors.TextSecondary,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium,
-                    ),
-                    maxLines = 1,
-                    modifier = GlanceModifier.defaultWeight(),
-                )
-                Spacer(GlanceModifier.width(4.dp))
-                Text(
-                    text = tempText,
-                    style = TextStyle(
-                        color = BraunWidgetColors.TextPrimary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                    ),
-                    maxLines = 1,
-                )
-            }
+                    .fillMaxHeight(),
+            )
+            Spacer(GlanceModifier.width(5.dp))
+            TemperatureSensorCell(
+                sensor = sensorsPadded[1],
+                isCompact = isCompact,
+                isNarrow = isNarrow,
+                modifier = GlanceModifier
+                    .defaultWeight()
+                    .fillMaxHeight(),
+            )
+            Spacer(GlanceModifier.width(5.dp))
+            TemperatureSensorCell(
+                sensor = sensorsPadded[2],
+                isCompact = isCompact,
+                isNarrow = isNarrow,
+                modifier = GlanceModifier
+                    .defaultWeight()
+                    .fillMaxHeight(),
+            )
+        }
+
+        Spacer(GlanceModifier.height(rowGap))
+
+        Row(
+            modifier = GlanceModifier
+                .fillMaxWidth()
+                .defaultWeight(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TemperatureSensorCell(
+                sensor = sensorsPadded[3],
+                isCompact = isCompact,
+                isNarrow = isNarrow,
+                modifier = GlanceModifier
+                    .defaultWeight()
+                    .fillMaxHeight(),
+            )
+            Spacer(GlanceModifier.width(5.dp))
+            TemperatureSensorCell(
+                sensor = sensorsPadded[4],
+                isCompact = isCompact,
+                isNarrow = isNarrow,
+                modifier = GlanceModifier
+                    .defaultWeight()
+                    .fillMaxHeight(),
+            )
+            Spacer(GlanceModifier.width(5.dp))
+            GateCellButton(
+                gateSensor = gateSensor,
+                isCompact = isCompact,
+                isNarrow = isNarrow,
+                modifier = GlanceModifier
+                    .defaultWeight()
+                    .fillMaxHeight(),
+            )
         }
     }
 }
@@ -1262,54 +1196,227 @@ private fun LightTileButton(
     entityId: String,
     label: String,
     isOn: Boolean,
+    isNarrow: Boolean,
     modifier: GlanceModifier = GlanceModifier,
 ) {
-    val bgColor = if (isOn) BraunWidgetColors.LightOnBg else BraunWidgetColors.Inset
-    val fgColor = if (isOn) BraunWidgetColors.LightOnText else BraunWidgetColors.TextSecondary
-    val dotColor = if (isOn) BraunWidgetColors.LightOnText else BraunWidgetColors.Divider
-    val fontSize = if (label.length > 16) 10.sp else 11.sp
+    val bgRes = if (isOn) R.drawable.bg_light_on else R.drawable.bg_light_off
+    val iconColor = if (isOn) BentoWidgetColors.Amber else BentoWidgetColors.IconMuted
+    val textColor = if (isOn) BentoWidgetColors.TextPrimary else BentoWidgetColors.TextLightMuted
+    val fontSize = when {
+        label.length > 12 && isNarrow -> 9.5.sp
+        label.length > 12 -> 10.sp
+        else -> 11.sp
+    }
 
     Row(
         modifier = modifier
-            .background(bgColor)
-            .cornerRadius(10.dp)
+            .background(ImageProvider(bgRes))
             .clickable(
                 actionRunCallback<ToggleLightAction>(
                     actionParametersOf(HaWidgetActionKeys.ENTITY_ID to entityId),
                 ),
             )
-            .padding(horizontal = 8.dp, vertical = 2.dp),
+            .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalAlignment = Alignment.Start,
     ) {
-        Box(
-            modifier = GlanceModifier
-                .size(6.dp)
-                .background(dotColor)
-                .cornerRadius(3.dp),
-        ) {}
+        Image(
+            provider = ImageProvider(R.drawable.ic_bulb),
+            contentDescription = null,
+            colorFilter = ColorFilter.tint(iconColor),
+            modifier = GlanceModifier.size(15.dp),
+        )
         Spacer(GlanceModifier.width(5.dp))
         Text(
             text = label,
             style = TextStyle(
-                color = fgColor,
+                color = textColor,
                 fontSize = fontSize,
                 fontWeight = if (isOn) FontWeight.Bold else FontWeight.Medium,
-                textAlign = TextAlign.Start,
             ),
             maxLines = 1,
+            modifier = GlanceModifier.defaultWeight(),
         )
+        if (isOn) {
+            Spacer(GlanceModifier.width(4.dp))
+            Image(
+                provider = ImageProvider(R.drawable.ic_toggle_on),
+                contentDescription = "Encendido",
+                modifier = GlanceModifier
+                    .width(26.dp)
+                    .height(15.dp),
+            )
+        }
     }
 }
 
-private fun modeDotColor(mode: String, isOn: Boolean): ColorProvider {
-    if (!isOn) return BraunWidgetColors.TextSecondary
-    return when (mode) {
-        "cool" -> BraunWidgetColors.CoolBlue
-        "heat" -> BraunWidgetColors.HeatOrange
-        "auto" -> BraunWidgetColors.AutoAmber
-        else -> BraunWidgetColors.Green
+@Composable
+private fun TemperatureSensorCell(
+    sensor: ResolvedTemperatureSensor,
+    isCompact: Boolean,
+    isNarrow: Boolean,
+    modifier: GlanceModifier = GlanceModifier,
+) {
+    val tempText = sensor.temperature?.let { String.format(Locale.US, "%.1f°", it) } ?: "--°"
+
+    Row(
+        modifier = modifier
+            .background(ImageProvider(R.drawable.bg_sensor_cell))
+            .padding(horizontal = if (isNarrow) 5.dp else 6.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Image(
+            provider = ImageProvider(R.drawable.ic_thermometer),
+            contentDescription = null,
+            colorFilter = ColorFilter.tint(BentoWidgetColors.TextSecondary),
+            modifier = GlanceModifier.size(if (isCompact) 12.dp else 14.dp),
+        )
+        Spacer(GlanceModifier.width(3.dp))
+        Column(
+            modifier = GlanceModifier.defaultWeight(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = sensor.shortLabel,
+                style = TextStyle(
+                    color = BentoWidgetColors.TextSecondary,
+                    fontSize = if (isNarrow) 8.5.sp else 9.sp,
+                    fontWeight = FontWeight.Medium,
+                ),
+                maxLines = 1,
+            )
+            Text(
+                text = tempText,
+                style = TextStyle(
+                    color = BentoWidgetColors.TextPrimary,
+                    fontSize = if (isCompact) 11.sp else 12.sp,
+                    fontWeight = FontWeight.Bold,
+                ),
+                maxLines = 1,
+            )
+        }
     }
+}
+
+@Composable
+private fun GateCellButton(
+    gateSensor: EntityState?,
+    isCompact: Boolean,
+    isNarrow: Boolean,
+    modifier: GlanceModifier = GlanceModifier,
+) {
+    val gateRaw = gateSensor?.state?.trim()?.lowercase().orEmpty()
+    val isGateUnavail = !isValidState(gateRaw)
+    val isGateOpen = !isGateUnavail && (
+        gateRaw == "on" ||
+            gateRaw == "open" ||
+            gateRaw == "opening" ||
+            gateRaw == "closing"
+        )
+
+    @DrawableRes val cellBgRes = when {
+        isGateOpen -> R.drawable.bg_gate_open
+        isGateUnavail -> R.drawable.bg_sensor_cell
+        else -> R.drawable.bg_gate_closed
+    }
+    @DrawableRes val pillBgRes = when {
+        isGateOpen -> R.drawable.bg_gate_pill_open
+        isGateUnavail -> R.drawable.bg_pill_neutral
+        else -> R.drawable.bg_pill_green_dark
+    }
+    val iconColor = when {
+        isGateOpen -> BentoWidgetColors.Amber
+        isGateUnavail -> BentoWidgetColors.IconMuted
+        else -> BentoWidgetColors.Emerald
+    }
+    val pillText = when {
+        isGateOpen -> "● Abierto"
+        isGateUnavail -> "● Offline"
+        else -> "● Cerrado"
+    }
+
+    Row(
+        modifier = modifier
+            .background(ImageProvider(cellBgRes))
+            .clickable(
+                actionRunCallback<TriggerGateAction>(
+                    actionParametersOf(HaWidgetActionKeys.ENTITY_ID to HaEntitiesConfig.GATE_SWITCH),
+                ),
+            )
+            .padding(horizontal = if (isNarrow) 5.dp else 6.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Image(
+            provider = ImageProvider(R.drawable.ic_gate),
+            contentDescription = null,
+            colorFilter = ColorFilter.tint(iconColor),
+            modifier = GlanceModifier.size(if (isCompact) 13.dp else 15.dp),
+        )
+        Spacer(GlanceModifier.width(3.dp))
+        Column(
+            modifier = GlanceModifier.defaultWeight(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Portón",
+                style = TextStyle(
+                    color = BentoWidgetColors.TextPrimary,
+                    fontSize = if (isCompact) 9.5.sp else 10.sp,
+                    fontWeight = FontWeight.Bold,
+                ),
+                maxLines = 1,
+            )
+            Spacer(GlanceModifier.height(1.dp))
+            Box(
+                modifier = GlanceModifier
+                    .background(ImageProvider(pillBgRes))
+                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = pillText,
+                    style = TextStyle(
+                        color = iconColor,
+                        fontSize = if (isNarrow) 7.sp else 7.5.sp,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+private fun isValidState(raw: String?): Boolean {
+    val normalized = raw?.trim()?.lowercase().orEmpty()
+    return normalized.isNotBlank() &&
+        normalized != "unavailable" &&
+        normalized != "unknown" &&
+        normalized != "none"
+}
+
+private fun resolveConnectionChannelLabel(snapshot: WidgetStateSnapshot): String {
+    val raw = snapshot.connectionType.trim()
+    return when {
+        raw.contains("local", ignoreCase = true) -> "Local"
+        raw.contains("extern", ignoreCase = true) -> "Externa"
+        raw.isNotBlank() -> raw
+        else -> "Local"
+    }
+}
+
+private fun resolveLightDisplayLabel(entityId: String): String =
+    LIGHT_DISPLAY_LABELS[entityId]
+        ?: HaEntitiesConfig.resolveLightLabel(entityId).replaceFirstChar { it.uppercase() }
+
+private fun isUnitIndirectWindOn(
+    climateEntityId: String,
+    entities: Map<String, EntityState>,
+): Boolean {
+    val attr = entities[climateEntityId]?.attributes?.get("indirect_wind")?.trim()?.lowercase()
+    if (attr == "true" || attr == "on") return true
+    return HaEntitiesConfig.resolveMideaAuxSwitches(climateEntityId, entities)
+        .indirectWindSwitches
+        .any { it.state.trim().equals("on", ignoreCase = true) }
 }
 
 private fun majorityValue(values: List<String>, tieOrder: List<String> = emptyList()): String? {
@@ -1346,39 +1453,4 @@ private fun formatUpdatedTime(updatedAtMillis: Long): String {
     if (updatedAtMillis <= 0L) return "--:--"
     val formatter = SimpleDateFormat("HH:mm", Locale.getDefault())
     return formatter.format(Date(updatedAtMillis))
-}
-
-@DrawableRes
-private fun weatherConditionDrawable(rawCondition: String?): Int {
-    return when (rawCondition?.lowercase()) {
-        "sunny" -> R.drawable.ic_weather_sunny
-        "clear-night" -> R.drawable.ic_weather_clear_night
-        "cloudy" -> R.drawable.ic_weather_cloudy
-        "rainy", "pouring" -> R.drawable.ic_weather_rainy
-        "lightning", "lightning-rainy" -> R.drawable.ic_weather_lightning
-        "snowy", "snowy-rainy", "hail" -> R.drawable.ic_weather_snowy
-        "fog" -> R.drawable.ic_weather_fog
-        "windy", "windy-variant" -> R.drawable.ic_weather_windy
-        else -> R.drawable.ic_weather_partly_cloudy
-    }
-}
-
-private fun translateWeatherCondition(rawCondition: String?): String {
-    return when (rawCondition?.lowercase()) {
-        "sunny" -> "Soleado"
-        "clear-night" -> "Despejado"
-        "partlycloudy" -> "Parcialmente nublado"
-        "cloudy" -> "Nublado"
-        "rainy" -> "Lluvia"
-        "pouring" -> "Lluvia intensa"
-        "lightning", "lightning-rainy" -> "Tormenta"
-        "fog" -> "Niebla"
-        "windy" -> "Viento"
-        "windy-variant" -> "Ventoso"
-        "snowy" -> "Nieve"
-        "snowy-rainy" -> "Aguanieve"
-        "hail" -> "Granizo"
-        null, "", "unavailable", "unknown" -> "Sin datos"
-        else -> rawCondition.replaceFirstChar { it.uppercase() }
-    }
 }

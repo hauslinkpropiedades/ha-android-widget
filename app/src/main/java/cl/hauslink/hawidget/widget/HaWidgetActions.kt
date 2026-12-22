@@ -1010,3 +1010,27 @@ class RefreshWidgetAction : ActionCallback {
         ensureRealtimeRunning(appContext)
     }
 }
+
+class ToggleTermoAction : ActionCallback {
+    override suspend fun onAction(
+        context: Context,
+        glanceId: GlanceId,
+        parameters: ActionParameters,
+    ) {
+        val appContext = context.applicationContext
+        val entityId = parameters[HaWidgetActionKeys.ENTITY_ID]?.takeIf { it.isNotBlank() }
+            ?: HaEntitiesConfig.TERMO_SWITCH
+        val domain = entityId.substringBefore('.', "switch")
+        val client = HaApiClient(SettingsStore(appContext))
+        val result = client.callService(
+            domain = domain,
+            service = "toggle",
+            payloadJson = entityPayload(entityId),
+        )
+        if (result.isSuccess) {
+            delay(350L)
+        }
+        HaSyncWorker.syncNow(appContext)
+        ensureRealtimeRunning(appContext)
+    }
+}
