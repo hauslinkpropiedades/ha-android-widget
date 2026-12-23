@@ -33,6 +33,7 @@ import androidx.glance.layout.height
 import androidx.glance.layout.padding
 import androidx.glance.layout.size
 import androidx.glance.layout.width
+import androidx.glance.layout.wrapContentHeight
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
 import androidx.glance.text.TextAlign
@@ -56,8 +57,10 @@ private object BentoWidgetColors {
     val TextSecondary = ColorProvider(Color(0xFF8E97A8))
     val TextLightMuted = ColorProvider(Color(0xFFCBD2DF))
     val IconMuted = ColorProvider(Color(0xFF6E788A))
+    val DotOff = ColorProvider(Color(0xFF525C6E))
     val Emerald = ColorProvider(Color(0xFF10D08A))
     val Cyan = ColorProvider(Color(0xFF17A2E5))
+    val HeatOrange = ColorProvider(Color(0xFFEA580C))
     val Amber = ColorProvider(Color(0xFFF5A623))
     val AlertRed = ColorProvider(Color(0xFFF87171))
     val White = ColorProvider(Color(0xFFFFFFFF))
@@ -90,7 +93,7 @@ class HaDashboardWidget : GlanceAppWidget() {
 @Composable
 private fun BentoDashboardContent(snapshot: WidgetStateSnapshot) {
     val widgetSize = LocalSize.current
-    val isCompactHeight = widgetSize.height < 450.dp
+    val isCompactHeight = widgetSize.height < 540.dp
     val isNarrowWidth = widgetSize.width < 325.dp
 
     val entities = snapshot.entities
@@ -102,10 +105,9 @@ private fun BentoDashboardContent(snapshot: WidgetStateSnapshot) {
     val gateSensor = entities[HaEntitiesConfig.GATE_SENSOR]
     val mideaUnits = HaEntitiesConfig.resolveMideaUnits(entities)
 
-    val rootPad = if (isCompactHeight) 7.dp else 9.dp
+    val rootPad = if (isCompactHeight) 6.dp else 8.dp
     val sectionGap = if (isCompactHeight) 5.dp else 6.dp
-    val dinHeight = if (isCompactHeight) 78.dp else 92.dp
-    val mideaHeight = if (isCompactHeight) 118.dp else 136.dp
+    val dinHeight = if (isCompactHeight) 78.dp else 88.dp
 
     Column(
         modifier = GlanceModifier
@@ -139,7 +141,7 @@ private fun BentoDashboardContent(snapshot: WidgetStateSnapshot) {
             isNarrow = isNarrowWidth,
             modifier = GlanceModifier
                 .fillMaxWidth()
-                .height(mideaHeight),
+                .defaultWeight(),
         )
 
         Spacer(GlanceModifier.height(sectionGap))
@@ -152,7 +154,7 @@ private fun BentoDashboardContent(snapshot: WidgetStateSnapshot) {
             isNarrow = isNarrowWidth,
             modifier = GlanceModifier
                 .fillMaxWidth()
-                .defaultWeight(),
+                .wrapContentHeight(),
         )
     }
 }
@@ -535,8 +537,22 @@ private fun MideaClimateCard(
     }
 
     val targetStr = activeTargetTemp?.let { formatTempCompact(it) } ?: "--°"
+    val activeAmbientTemp = if (isMasterView) avgAmbient else selectedUnit.currentTemp
+    val ambientStr = activeAmbientTemp?.let { String.format(Locale.US, "%.1f°", it) } ?: "--°"
+    val targetSubLabel = if (isMasterView) "MAESTRO" else selectedUnit.label.uppercase(Locale.getDefault())
+    val ambientHeading = if (isMasterView) "PROM. AMBIENTE" else "AMBIENTE"
+    val targetTempColor = when {
+        activeIsCool -> BentoWidgetColors.Cyan
+        activeIsHeat -> BentoWidgetColors.HeatOrange
+        activeIsAuto -> BentoWidgetColors.Amber
+        else -> BentoWidgetColors.TextPrimary
+    }
     val zoneParam = if (isMasterView) HaEntitiesConfig.CLIMATE_ZONE_ALL else selectedUnit.entityId
-    val rowGap = if (isCompact) 4.dp else 5.dp
+    val rowGap = if (isCompact) 5.dp else 6.dp
+    val zoneRowHeight = if (isCompact) 26.dp else 29.dp
+    val modeRowHeight = if (isCompact) 38.dp else 42.dp
+    val fanRowHeight = if (isCompact) 26.dp else 30.dp
+    val stepBtnSize = if (isCompact) 36.dp else 38.dp
 
     Column(
         modifier = modifier
@@ -587,100 +603,72 @@ private fun MideaClimateCard(
 
         Spacer(GlanceModifier.height(rowGap))
 
-        // Row 1: Zone selector (6 balanced chips in 1 line)
+        // Main temperature hero row: big setpoint + ambient avg + comfortable (-) (+) circles
         Row(
             modifier = GlanceModifier
                 .fillMaxWidth()
-                .height(if (isCompact) 22.dp else 25.dp),
+                .defaultWeight()
+                .padding(horizontal = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ZoneChip(
-                label = "Todos",
-                isSelected = isMasterView,
-                isOn = onUnits.isNotEmpty(),
-                zoneKey = HaEntitiesConfig.CLIMATE_ZONE_ALL,
-                isNarrow = isNarrow,
-                modifier = GlanceModifier
-                    .defaultWeight()
-                    .fillMaxHeight(),
-            )
-            units.take(5).forEach { unit ->
-                Spacer(GlanceModifier.width(3.dp))
-                ZoneChip(
-                    label = unit.label,
-                    isSelected = selectedUnit?.entityId == unit.entityId,
-                    isOn = unit.isOn,
-                    zoneKey = unit.entityId,
-                    isNarrow = isNarrow,
-                    modifier = GlanceModifier
-                        .defaultWeight()
-                        .fillMaxHeight(),
-                )
-            }
-        }
-
-        Spacer(GlanceModifier.height(rowGap))
-
-        // Row 2: Mode segmented control + stepper + ON/OFF pill
-        Row(
-            modifier = GlanceModifier
-                .fillMaxWidth()
-                .height(if (isCompact) 28.dp else 31.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(
-                modifier = GlanceModifier
-                    .defaultWeight()
-                    .fillMaxHeight()
-                    .background(ImageProvider(R.drawable.bg_segmented_track))
-                    .padding(2.dp),
+            Column(
+                modifier = GlanceModifier.defaultWeight(),
+                horizontalAlignment = Alignment.Start,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                HvacSegmentButton(
-                    label = "Frío",
-                    isActive = activeIsCool,
-                    activeBgRes = R.drawable.bg_segment_cyan,
-                    mode = "cool",
-                    zone = zoneParam,
-                    isNarrow = isNarrow,
-                    modifier = GlanceModifier
-                        .defaultWeight()
-                        .fillMaxHeight(),
+                Text(
+                    text = targetStr,
+                    style = TextStyle(
+                        color = targetTempColor,
+                        fontSize = if (isCompact) 26.sp else 30.sp,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    maxLines = 1,
                 )
-                HvacSegmentButton(
-                    label = "Calor",
-                    isActive = activeIsHeat,
-                    activeBgRes = R.drawable.bg_segment_orange,
-                    mode = "heat",
-                    zone = zoneParam,
-                    isNarrow = isNarrow,
-                    modifier = GlanceModifier
-                        .defaultWeight()
-                        .fillMaxHeight(),
-                )
-                HvacSegmentButton(
-                    label = "Auto",
-                    isActive = activeIsAuto,
-                    activeBgRes = R.drawable.bg_segment_amber,
-                    mode = "auto",
-                    zone = zoneParam,
-                    isNarrow = isNarrow,
-                    modifier = GlanceModifier
-                        .defaultWeight()
-                        .fillMaxHeight(),
+                Text(
+                    text = targetSubLabel,
+                    style = TextStyle(
+                        color = BentoWidgetColors.TextSecondary,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    maxLines = 1,
                 )
             }
 
-            Spacer(GlanceModifier.width(5.dp))
+            Column(
+                modifier = GlanceModifier.defaultWeight(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = ambientHeading,
+                    style = TextStyle(
+                        color = BentoWidgetColors.TextSecondary,
+                        fontSize = if (isNarrow) 8.sp else 8.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                    ),
+                    maxLines = 1,
+                )
+                Text(
+                    text = ambientStr,
+                    style = TextStyle(
+                        color = BentoWidgetColors.TextPrimary,
+                        fontSize = if (isCompact) 16.sp else 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                    ),
+                    maxLines = 1,
+                )
+            }
 
-            // Compact stepper (-) XX° (+)
             Row(
-                modifier = GlanceModifier.fillMaxHeight(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(
                     modifier = GlanceModifier
-                        .size(if (isCompact) 24.dp else 26.dp)
+                        .size(stepBtnSize)
                         .background(ImageProvider(R.drawable.bg_circle_btn))
                         .clickable(
                             actionRunCallback<ClimateTempDeltaAction>(
@@ -696,27 +684,17 @@ private fun MideaClimateCard(
                         text = "−",
                         style = TextStyle(
                             color = BentoWidgetColors.TextPrimary,
-                            fontSize = 14.sp,
+                            fontSize = 18.sp,
                             fontWeight = FontWeight.Bold,
                             textAlign = TextAlign.Center,
                         ),
                         maxLines = 1,
                     )
                 }
-                Text(
-                    text = targetStr,
-                    style = TextStyle(
-                        color = BentoWidgetColors.TextPrimary,
-                        fontSize = if (isCompact) 14.sp else 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        textAlign = TextAlign.Center,
-                    ),
-                    maxLines = 1,
-                    modifier = GlanceModifier.width(if (isNarrow) 34.dp else 38.dp),
-                )
+                Spacer(GlanceModifier.width(6.dp))
                 Box(
                     modifier = GlanceModifier
-                        .size(if (isCompact) 24.dp else 26.dp)
+                        .size(stepBtnSize)
                         .background(ImageProvider(R.drawable.bg_circle_btn))
                         .clickable(
                             actionRunCallback<ClimateTempDeltaAction>(
@@ -732,7 +710,7 @@ private fun MideaClimateCard(
                         text = "+",
                         style = TextStyle(
                             color = BentoWidgetColors.TextPrimary,
-                            fontSize = 14.sp,
+                            fontSize = 18.sp,
                             fontWeight = FontWeight.Bold,
                             textAlign = TextAlign.Center,
                         ),
@@ -740,30 +718,185 @@ private fun MideaClimateCard(
                     )
                 }
             }
+        }
 
+        Spacer(GlanceModifier.height(rowGap))
+
+        // Zone selector 3x2 grid (Todos + 5 rooms with per-room temperature)
+        val unit0 = units.getOrNull(0)
+        val unit1 = units.getOrNull(1)
+        val unit2 = units.getOrNull(2)
+        val unit3 = units.getOrNull(3)
+        val unit4 = units.getOrNull(4)
+
+        Column(modifier = GlanceModifier.fillMaxWidth().wrapContentHeight()) {
+            Row(
+                modifier = GlanceModifier
+                    .fillMaxWidth()
+                    .height(zoneRowHeight),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ZoneGridChip(
+                    label = "Todos",
+                    trailingText = "${onUnits.size}/${units.size}",
+                    isSelected = isMasterView,
+                    isOn = onUnits.isNotEmpty(),
+                    zoneKey = HaEntitiesConfig.CLIMATE_ZONE_ALL,
+                    isNarrow = isNarrow,
+                    modifier = GlanceModifier
+                        .defaultWeight()
+                        .fillMaxHeight(),
+                )
+                Spacer(GlanceModifier.width(4.dp))
+                if (unit0 != null) {
+                    ZoneUnitGridChip(
+                        unit = unit0,
+                        isSelected = selectedUnit?.entityId == unit0.entityId,
+                        isNarrow = isNarrow,
+                        modifier = GlanceModifier
+                            .defaultWeight()
+                            .fillMaxHeight(),
+                    )
+                } else {
+                    Spacer(GlanceModifier.defaultWeight())
+                }
+                Spacer(GlanceModifier.width(4.dp))
+                if (unit1 != null) {
+                    ZoneUnitGridChip(
+                        unit = unit1,
+                        isSelected = selectedUnit?.entityId == unit1.entityId,
+                        isNarrow = isNarrow,
+                        modifier = GlanceModifier
+                            .defaultWeight()
+                            .fillMaxHeight(),
+                    )
+                } else {
+                    Spacer(GlanceModifier.defaultWeight())
+                }
+            }
+
+            Spacer(GlanceModifier.height(4.dp))
+
+            Row(
+                modifier = GlanceModifier
+                    .fillMaxWidth()
+                    .height(zoneRowHeight),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (unit2 != null) {
+                    ZoneUnitGridChip(
+                        unit = unit2,
+                        isSelected = selectedUnit?.entityId == unit2.entityId,
+                        isNarrow = isNarrow,
+                        modifier = GlanceModifier
+                            .defaultWeight()
+                            .fillMaxHeight(),
+                    )
+                } else {
+                    Spacer(GlanceModifier.defaultWeight())
+                }
+                Spacer(GlanceModifier.width(4.dp))
+                if (unit3 != null) {
+                    ZoneUnitGridChip(
+                        unit = unit3,
+                        isSelected = selectedUnit?.entityId == unit3.entityId,
+                        isNarrow = isNarrow,
+                        modifier = GlanceModifier
+                            .defaultWeight()
+                            .fillMaxHeight(),
+                    )
+                } else {
+                    Spacer(GlanceModifier.defaultWeight())
+                }
+                Spacer(GlanceModifier.width(4.dp))
+                if (unit4 != null) {
+                    ZoneUnitGridChip(
+                        unit = unit4,
+                        isSelected = selectedUnit?.entityId == unit4.entityId,
+                        isNarrow = isNarrow,
+                        modifier = GlanceModifier
+                            .defaultWeight()
+                            .fillMaxHeight(),
+                    )
+                } else {
+                    Spacer(GlanceModifier.defaultWeight())
+                }
+            }
+        }
+
+        Spacer(GlanceModifier.height(rowGap))
+
+        // Mode buttons + prominent ENCENDER / APAGAR button (4 equal-width columns)
+        Row(
+            modifier = GlanceModifier
+                .fillMaxWidth()
+                .height(modeRowHeight),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            HvacModeTileButton(
+                label = "Frío",
+                isActive = activeIsCool,
+                activeBgRes = R.drawable.bg_mode_cool,
+                mode = "cool",
+                zone = zoneParam,
+                isNarrow = isNarrow,
+                modifier = GlanceModifier
+                    .defaultWeight()
+                    .fillMaxHeight(),
+            )
             Spacer(GlanceModifier.width(5.dp))
-
+            HvacModeTileButton(
+                label = "Calor",
+                isActive = activeIsHeat,
+                activeBgRes = R.drawable.bg_mode_heat,
+                mode = "heat",
+                zone = zoneParam,
+                isNarrow = isNarrow,
+                modifier = GlanceModifier
+                    .defaultWeight()
+                    .fillMaxHeight(),
+            )
+            Spacer(GlanceModifier.width(5.dp))
+            HvacModeTileButton(
+                label = "Auto",
+                isActive = activeIsAuto,
+                activeBgRes = R.drawable.bg_mode_auto,
+                mode = "auto",
+                zone = zoneParam,
+                isNarrow = isNarrow,
+                modifier = GlanceModifier
+                    .defaultWeight()
+                    .fillMaxHeight(),
+            )
+            Spacer(GlanceModifier.width(5.dp))
             Box(
                 modifier = GlanceModifier
-                    .width(if (isNarrow) 38.dp else 44.dp)
+                    .defaultWeight()
                     .fillMaxHeight()
                     .background(
                         ImageProvider(
-                            if (isPowerOn) R.drawable.bg_pill_on_green else R.drawable.bg_termo_off,
+                            if (isPowerOn) R.drawable.bg_btn_power_off else R.drawable.bg_btn_power_on,
                         ),
                     )
                     .clickable(
                         actionRunCallback<ClimateToggleAction>(
-                            actionParametersOf(HaWidgetActionKeys.CLIMATE_ZONE to zoneParam),
+                            actionParametersOf(
+                                HaWidgetActionKeys.CLIMATE_ZONE to zoneParam,
+                                HaWidgetActionKeys.CLIMATE_POWER_ACTION to if (isPowerOn) {
+                                    HaWidgetActionKeys.POWER_ACTION_OFF
+                                } else {
+                                    HaWidgetActionKeys.POWER_ACTION_ON
+                                },
+                            ),
                         ),
                     ),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = if (isPowerOn) "ON" else "OFF",
+                    text = if (isPowerOn) "APAGAR" else "ENCENDER",
                     style = TextStyle(
-                        color = if (isPowerOn) BentoWidgetColors.White else BentoWidgetColors.TextSecondary,
-                        fontSize = 10.sp,
+                        color = BentoWidgetColors.White,
+                        fontSize = if (isNarrow) 9.sp else 10.sp,
                         fontWeight = FontWeight.Bold,
                         textAlign = TextAlign.Center,
                     ),
@@ -774,11 +907,11 @@ private fun MideaClimateCard(
 
         Spacer(GlanceModifier.height(rowGap))
 
-        // Row 3: Fan speed segmented control + indirect wind indicator
+        // Fan speed segmented control + indirect wind toggle/indicator
         Row(
             modifier = GlanceModifier
                 .fillMaxWidth()
-                .height(if (isCompact) 23.dp else 26.dp),
+                .height(fanRowHeight),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(
@@ -835,11 +968,16 @@ private fun MideaClimateCard(
 
             Box(
                 modifier = GlanceModifier
-                    .width(28.dp)
+                    .width(if (isCompact) 28.dp else 32.dp)
                     .fillMaxHeight()
                     .background(
                         ImageProvider(
                             if (indirectWindActive) R.drawable.bg_wind_active else R.drawable.bg_subcard_dark,
+                        ),
+                    )
+                    .clickable(
+                        actionRunCallback<ClimateToggleIndirectWindAction>(
+                            actionParametersOf(HaWidgetActionKeys.CLIMATE_ZONE to zoneParam),
                         ),
                     ),
                 contentAlignment = Alignment.Center,
@@ -850,7 +988,7 @@ private fun MideaClimateCard(
                     colorFilter = ColorFilter.tint(
                         if (indirectWindActive) BentoWidgetColors.Cyan else BentoWidgetColors.IconMuted,
                     ),
-                    modifier = GlanceModifier.size(14.dp),
+                    modifier = GlanceModifier.size(15.dp),
                 )
             }
         }
@@ -858,8 +996,28 @@ private fun MideaClimateCard(
 }
 
 @Composable
-private fun ZoneChip(
+private fun ZoneUnitGridChip(
+    unit: ResolvedClimateUnit,
+    isSelected: Boolean,
+    isNarrow: Boolean,
+    modifier: GlanceModifier = GlanceModifier,
+) {
+    val tempLabel = unit.currentTemp?.let { "${it.roundToInt()}°" } ?: "--°"
+    ZoneGridChip(
+        label = unit.label,
+        trailingText = tempLabel,
+        isSelected = isSelected,
+        isOn = unit.isOn,
+        zoneKey = unit.entityId,
+        isNarrow = isNarrow,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun ZoneGridChip(
     label: String,
+    trailingText: String,
     isSelected: Boolean,
     isOn: Boolean,
     zoneKey: String,
@@ -868,6 +1026,8 @@ private fun ZoneChip(
 ) {
     val bgRes = if (isSelected) R.drawable.bg_zone_chip_selected else R.drawable.bg_zone_chip
     val fg = if (isSelected) BentoWidgetColors.TextPrimary else BentoWidgetColors.TextLightMuted
+    val trailingFg = if (isSelected) BentoWidgetColors.TextPrimary else BentoWidgetColors.TextSecondary
+    val dotTint = if (isOn) BentoWidgetColors.Cyan else BentoWidgetColors.DotOff
 
     Row(
         modifier = modifier
@@ -877,26 +1037,34 @@ private fun ZoneChip(
                     actionParametersOf(HaWidgetActionKeys.CLIMATE_ZONE to zoneKey),
                 ),
             )
-            .padding(horizontal = 2.dp),
+            .padding(horizontal = if (isNarrow) 5.dp else 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        if (isOn) {
-            Image(
-                provider = ImageProvider(R.drawable.ic_dot),
-                contentDescription = null,
-                colorFilter = ColorFilter.tint(BentoWidgetColors.Cyan),
-                modifier = GlanceModifier.size(4.dp),
-            )
-            Spacer(GlanceModifier.width(2.dp))
-        }
+        Image(
+            provider = ImageProvider(R.drawable.ic_dot),
+            contentDescription = null,
+            colorFilter = ColorFilter.tint(dotTint),
+            modifier = GlanceModifier.size(5.dp),
+        )
+        Spacer(GlanceModifier.width(4.dp))
         Text(
             text = label,
             style = TextStyle(
                 color = fg,
-                fontSize = if (isNarrow) 8.5.sp else 9.5.sp,
+                fontSize = if (isNarrow) 9.sp else 10.sp,
                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                textAlign = TextAlign.Center,
+            ),
+            maxLines = 1,
+            modifier = GlanceModifier.defaultWeight(),
+        )
+        Spacer(GlanceModifier.width(2.dp))
+        Text(
+            text = trailingText,
+            style = TextStyle(
+                color = trailingFg,
+                fontSize = if (isNarrow) 8.5.sp else 9.5.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.End,
             ),
             maxLines = 1,
         )
@@ -904,7 +1072,7 @@ private fun ZoneChip(
 }
 
 @Composable
-private fun HvacSegmentButton(
+private fun HvacModeTileButton(
     label: String,
     isActive: Boolean,
     @DrawableRes activeBgRes: Int,
@@ -913,28 +1081,26 @@ private fun HvacSegmentButton(
     isNarrow: Boolean,
     modifier: GlanceModifier = GlanceModifier,
 ) {
-    val baseModifier = if (isActive) {
-        modifier.background(ImageProvider(activeBgRes))
-    } else {
-        modifier
-    }
+    val bgRes = if (isActive) activeBgRes else R.drawable.bg_mode_inactive
     Box(
-        modifier = baseModifier.clickable(
-            actionRunCallback<ClimateSetModeAction>(
-                actionParametersOf(
-                    HaWidgetActionKeys.CLIMATE_ZONE to zone,
-                    HaWidgetActionKeys.HVAC_MODE to mode,
+        modifier = modifier
+            .background(ImageProvider(bgRes))
+            .clickable(
+                actionRunCallback<ClimateSetModeAction>(
+                    actionParametersOf(
+                        HaWidgetActionKeys.CLIMATE_ZONE to zone,
+                        HaWidgetActionKeys.HVAC_MODE to mode,
+                    ),
                 ),
             ),
-        ),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
             style = TextStyle(
-                color = if (isActive) BentoWidgetColors.White else BentoWidgetColors.TextSecondary,
-                fontSize = if (isNarrow) 9.sp else 10.sp,
-                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+                color = if (isActive) BentoWidgetColors.White else BentoWidgetColors.TextLightMuted,
+                fontSize = if (isNarrow) 10.sp else 11.sp,
+                fontWeight = FontWeight.Bold,
                 textAlign = TextAlign.Center,
             ),
             maxLines = 1,
@@ -1009,17 +1175,19 @@ private fun ControlHogarCard(
     }
 
     val rowGap = if (isCompact) 4.dp else 5.dp
+    val lightRowHeight = if (isCompact) 34.dp else 37.dp
+    val sensorRowHeight = if (isCompact) 42.dp else 45.dp
 
     Column(
         modifier = modifier
             .background(ImageProvider(R.drawable.bg_card_dark))
-            .padding(horizontal = 9.dp, vertical = if (isCompact) 6.dp else 8.dp),
+            .padding(horizontal = 9.dp, vertical = if (isCompact) 6.dp else 7.dp),
     ) {
         // Header
         Row(
             modifier = GlanceModifier
                 .fillMaxWidth()
-                .height(if (isCompact) 18.dp else 20.dp),
+                .height(18.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Image(
@@ -1059,11 +1227,11 @@ private fun ControlHogarCard(
 
         Spacer(GlanceModifier.height(rowGap))
 
-        // Lights 2x2 grid
+        // Lights 2x2 grid (compact single-line buttons, no vertical bloat)
         Row(
             modifier = GlanceModifier
                 .fillMaxWidth()
-                .defaultWeight(),
+                .height(lightRowHeight),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             LightTileButton(
@@ -1092,7 +1260,7 @@ private fun ControlHogarCard(
         Row(
             modifier = GlanceModifier
                 .fillMaxWidth()
-                .defaultWeight(),
+                .height(lightRowHeight),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             LightTileButton(
@@ -1118,11 +1286,11 @@ private fun ControlHogarCard(
 
         Spacer(GlanceModifier.height(if (isCompact) 5.dp else 6.dp))
 
-        // 3x2 grid: 5 temperature sensors + Portón in bottom-right cell (equal height & width)
+        // 3x2 grid: 5 temperature sensors + Portón in bottom-right cell (compact uniform cells)
         Row(
             modifier = GlanceModifier
                 .fillMaxWidth()
-                .defaultWeight(),
+                .height(sensorRowHeight),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             TemperatureSensorCell(
@@ -1158,7 +1326,7 @@ private fun ControlHogarCard(
         Row(
             modifier = GlanceModifier
                 .fillMaxWidth()
-                .defaultWeight(),
+                .height(sensorRowHeight),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             TemperatureSensorCell(
@@ -1216,7 +1384,7 @@ private fun LightTileButton(
                     actionParametersOf(HaWidgetActionKeys.ENTITY_ID to entityId),
                 ),
             )
-            .padding(horizontal = 8.dp),
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Image(
