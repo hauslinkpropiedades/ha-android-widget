@@ -7,6 +7,7 @@ import androidx.glance.GlanceId
 import androidx.glance.action.ActionParameters
 import androidx.glance.appwidget.action.ActionCallback
 import androidx.glance.appwidget.updateAll
+import cl.hauslink.hawidget.data.ClimateLocalSelection
 import cl.hauslink.hawidget.data.EntityState
 import cl.hauslink.hawidget.data.HaApiClient
 import cl.hauslink.hawidget.data.HaEntitiesConfig
@@ -53,8 +54,7 @@ object HaWidgetActionKeys {
 private const val GATE_LOG_TAG = "HaGateAction"
 private const val GATE_REFRESH_DEBOUNCE_MS = 500L
 private const val GATE_REFRESH_MIN_INTERVAL_MS = 1000L
-private const val MIDEA_DEFAULT_ON_LOG_TAG = "HaMideaDefaultOn"
-private const val MIDEA_DEFAULT_COOL_TEMP = 24.0
+private const val MIDEA_ON_LOG_TAG = "HaMideaPowerOn"
 private const val MIDEA_STAGGER_DELAY_MS = 150L
 private const val MIDEA_AFTER_HVAC_DELAY_MS = 450L
 private const val MIDEA_AFTER_TEMP_DELAY_MS = 900L
@@ -63,7 +63,156 @@ private const val MIDEA_AFTER_INDIRECT_WIND_DELAY_MS = 350L
 private const val MIDEA_VERIFY_DELAY_MS = 1500L
 private const val MIDEA_BROADCAST_AWAIT_MS = 7500L
 
-private object MideaDefaultOnCoordinator {
+private val VALID_MIDEA_HVAC_MODES = setOf("cool", "heat", "auto")
+
+internal data class EffectiveClimateSelection(
+    val hvacMode: String?,
+    val targetTemp: Double?,
+    val indirectWind: Boolean?,
+    val fanMode: String?,
+    val fanIsOnePercent: Boolean,
+    val isPowerOn: Boolean,
+)
+
+internal fun isMideaIndirectWindOn(
+    climateEntityId: String,
+    entities: Map<String, EntityState>,
+): Boolean {
+    val attr = entities[climateEntityId]?.attributes?.get("indirect_wind")?.trim()?.lowercase()
+    if (attr == "true" || attr == "on") return true
+    if (attr == "false" || attr == "off") return false
+    return HaEntitiesConfig.resolveMideaAuxSwitches(climateEntityId, entities)
+        .indirectWindSwitches
+        .any { it.state.trim().equals("on", ignoreCase = true) }
+}
+
+private fun hasKnownIndirectWindState(
+    climateEntityId: String,
+    entities: Map<String, EntityState>,
+): Boolean {
+    val attr = entities[climateEntityId]?.attributes?.get("indirect_wind")?.trim()?.lowercase()
+    if (attr == "true" || attr == "on" || attr == "false" || attr == "off") return true
+    return HaEntitiesConfig.resolveMideaAuxSwitches(climateEntityId, entities)
+        .indirectWindSwitches
+        .any { sw ->
+            val st = sw.state.trim().lowercase()
+            st == "on" || st == "off"
+        }
+}
+
+private fun pickMajorityValue(values: List<String>, tieOrder: List<String> = emptyList()): String? {
+    if (values.isEmpty()) return null
+    val counts = linkedMapOf<String, Int>()
+    values.forEach { v -> counts[v] = (counts[v] ?: 0) + 1 }
+    var best: String? = null
+    var bestCount = -1
+    counts.forEach { (value, count) ->
+        if (count > bestCount) {
+            best = value
+            bestCount = count
+        } else if (count == bestCount && best != null) {
+            val valRank = tieOrder.indexOf(value)
+            val bestRank = tieOrder.indexOf(best)
+            if (valRank != -1 && (bestRank == -1 || valRank < bestRank)) {
+                best = value
+            }
+        }
+    }
+    return best
+}
+
+private fun snapAndClampTemp(temp: Double, step: Double, minTemp: Double, maxTemp: Double): Double {
+    val safeMin = if (minTemp <= maxTemp) minTemp else 16.0
+    val safeMax = if (minTemp <= maxTemp) maxTemp else 30.0
+    val safeStep = if (step > 0.0) step else 0.5
+    return ((temp / safeStep).roundToInt() * safeStep).coerceIn(safeMin, safeMax)
+}
+
+internal fun resolveEffectiveClimateSelection(
+    targets: List<ResolvedClimateUnit>,
+    entities: Map<String, EntityState>,
+    localSelection: ClimateLocalSelection,
+): EffectiveClimateSelection {
+    val onlineUnits = targets.filter { it.exists }
+    val onUnits = onlineUnits.filter { it.isOn }
+    val isPowerOn = onUnits.isNotEmpty()
+    val pool = onUnits.ifEmpty { onlineUnits }.ifEmpty { targets }
+
+    val minTemp = pool.maxOfOrNull { it.minTemp } ?: 16.0
+    val maxTemp = pool.minOfOrNull { it.maxTemp } ?: 30.0
+    val step = pool.firstOrNull()?.step ?: 0.5
+
+    val rawHaTemp = pool.mapNotNull { it.targetTemp }.takeIf { it.isNotEmpty() }?.average()
+    val targetTemp = if (isPowerOn) {
+        rawHaTemp?.let { snapAndClampTemp(it, step, minTemp, maxTemp) }
+    } else {
+        (localSelection.targetTemp ?: rawHaTemp)?.let { snapAndClampTemp(it, step, minTemp, maxTemp) }
+    }
+
+    val hvacMode = if (isPowerOn) {
+        val modes = onUnits.map { it.mode.lowercase() }
+        if (modes.all { it == modes.first() }) {
+            modes.first()
+        } else {
+            pickMajorityValue(modes, listOf("cool", "heat", "auto")) ?: modes.first()
+        }
+    } else {
+        val saved = localSelection.hvacMode?.trim()?.lowercase()
+        saved?.takeIf { it in VALID_MIDEA_HVAC_MODES }
+            ?: pool.map { it.mode.lowercase() }.firstOrNull { it in VALID_MIDEA_HVAC_MODES }
+    }
+
+    val haIndirectKnown = pool.any { hasKnownIndirectWindState(it.entityId, entities) }
+    val haIndirectOn = if (isPowerOn) {
+        onUnits.any { isMideaIndirectWindOn(it.entityId, entities) }
+    } else {
+        pool.any { isMideaIndirectWindOn(it.entityId, entities) }
+    }
+    val indirectWind = if (isPowerOn) {
+        if (haIndirectKnown) haIndirectOn else localSelection.indirectWind
+    } else {
+        localSelection.indirectWind ?: if (haIndirectKnown) haIndirectOn else null
+    }
+
+    val haFanIsOnePercent = pool.any { unit ->
+        val numId = HaEntitiesConfig.resolveMideaFanSpeedNumberId(unit.entityId, entities)
+        val numVal = numId?.let { entities[it]?.state?.trim()?.toDoubleOrNull() }
+        numVal != null && abs(numVal - 1.0) <= 0.05
+    }
+    val rawHaFanModes = pool.mapNotNull { unit ->
+        entities[unit.entityId]?.attributes?.get("fan_mode")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+    }
+    val haFanMode = pickMajorityValue(rawHaFanModes)
+
+    val savedFan = localSelection.fanMode?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+    val fanMode: String?
+    val fanIsOnePercent: Boolean
+    if (isPowerOn) {
+        fanMode = if (haFanIsOnePercent) "low" else (haFanMode ?: savedFan)
+        fanIsOnePercent = haFanIsOnePercent
+    } else {
+        fanMode = savedFan ?: if (haFanIsOnePercent) "low" else haFanMode
+        fanIsOnePercent = if (savedFan != null) savedFan == "low" else haFanIsOnePercent
+    }
+
+    return EffectiveClimateSelection(
+        hvacMode = hvacMode,
+        targetTemp = targetTemp,
+        indirectWind = indirectWind,
+        fanMode = fanMode,
+        fanIsOnePercent = fanIsOnePercent,
+        isPowerOn = isPowerOn,
+    )
+}
+
+private data class MideaPowerOnProfile(
+    val hvacMode: String,
+    val targetTemp: Double?,
+    val indirectWind: Boolean?,
+    val fanMode: String?,
+)
+
+private object MideaPowerOnCoordinator {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
     private var activeJob: Job? = null
@@ -78,8 +227,8 @@ private object MideaDefaultOnCoordinator {
                     throw e
                 } catch (e: Exception) {
                     Log.e(
-                        MIDEA_DEFAULT_ON_LOG_TAG,
-                        "Error inesperado en secuencia default ON: ${e.javaClass.simpleName}: ${e.message}",
+                        MIDEA_ON_LOG_TAG,
+                        "Error inesperado en secuencia ON: ${e.javaClass.simpleName}: ${e.message}",
                         e,
                     )
                 }
@@ -421,13 +570,34 @@ class ClimateToggleAction : ActionCallback {
             else -> stateTargets.any { it.isOn }
         }
 
+        val currentSelection = snapshot.climateSelectionFor(effectiveZone)
+        val effective = resolveEffectiveClimateSelection(
+            targets = stateTargets.ifEmpty {
+                resolveTargetClimateUnits(
+                    entities = workingEntities,
+                    zone = effectiveZone,
+                    includeAllSlotsWhenAll = isAllMode,
+                )
+            },
+            entities = workingEntities,
+            localSelection = currentSelection,
+        )
+
         Log.i(
-            MIDEA_DEFAULT_ON_LOG_TAG,
-            "ClimateToggleAction | zone=$effectiveZone | isAll=$isAllMode | explicitAction=${explicitAction ?: "toggle"} | accion=${if (shouldTurnOff) "APAGAR" else "ENCENDER_DEFAULT_24C"}",
+            MIDEA_ON_LOG_TAG,
+            "ClimateToggleAction | zone=$effectiveZone | isAll=$isAllMode | explicitAction=${explicitAction ?: "toggle"} | accion=${if (shouldTurnOff) "APAGAR" else "ENCENDER_SELECCION"}",
         )
 
         if (shouldTurnOff) {
-            MideaDefaultOnCoordinator.cancelActive()
+            MideaPowerOnCoordinator.cancelActive()
+            store.updateClimateSelection(effectiveZone) { prev ->
+                ClimateLocalSelection(
+                    hvacMode = effective.hvacMode ?: prev.hvacMode,
+                    targetTemp = effective.targetTemp ?: prev.targetTemp,
+                    indirectWind = effective.indirectWind ?: prev.indirectWind,
+                    fanMode = effective.fanMode ?: prev.fanMode,
+                )
+            }
             val turnOffTargets = stateTargets.ifEmpty {
                 resolveTargetClimateUnits(
                     entities = workingEntities,
@@ -458,13 +628,29 @@ class ClimateToggleAction : ActionCallback {
         )
         if (turnOnTargets.isEmpty()) return
 
+        val profile = MideaPowerOnProfile(
+            hvacMode = effective.hvacMode?.takeIf { it in VALID_MIDEA_HVAC_MODES } ?: "cool",
+            targetTemp = effective.targetTemp,
+            indirectWind = effective.indirectWind,
+            fanMode = effective.fanMode,
+        )
+        store.updateClimateSelection(effectiveZone) { prev ->
+            prev.copy(
+                hvacMode = profile.hvacMode,
+                targetTemp = profile.targetTemp ?: prev.targetTemp,
+                indirectWind = profile.indirectWind ?: prev.indirectWind,
+                fanMode = profile.fanMode ?: prev.fanMode,
+            )
+        }
+
         ensureRealtimeRunning(appContext)
-        val job = MideaDefaultOnCoordinator.launchExclusive {
-            val needsPostDelay = turnOnTargetsWithDefaultProfile(
+        val job = MideaPowerOnCoordinator.launchExclusive {
+            val needsPostDelay = turnOnTargetsWithProfile(
                 client = client,
                 targets = turnOnTargets,
                 cachedStates = workingEntities,
                 isAllMode = isAllMode,
+                profile = profile,
             )
             if (needsPostDelay) {
                 delay(400L)
@@ -477,40 +663,28 @@ class ClimateToggleAction : ActionCallback {
     }
 }
 
-private fun hasCachedDefaultOnMetadata(
-    climateEntityId: String,
-    states: Map<String, EntityState>,
-): Boolean {
-    val attrs = states[climateEntityId]?.attributes ?: return false
-    return attrs.containsKey("fan_modes") &&
-        attrs.containsKey("swing_modes") &&
-        attrs.containsKey("preset_modes")
-}
-
 private data class MideaUnitVerification(
     val unit: ResolvedClimateUnit,
     val metadata: MideaDeviceMetadata,
     val climateState: EntityState?,
-    val fanModeIsAuto: Boolean,
-    val fanNumberNotOne: Boolean,
-    val indirectWindOff: Boolean,
+    val retryFan: Boolean,
+    val retryIndirectWind: Boolean,
 ) {
     val needsRetry: Boolean
-        get() = fanModeIsAuto || fanNumberNotOne || indirectWindOff
+        get() = retryFan || retryIndirectWind
 }
 
-private suspend fun turnOnTargetsWithDefaultProfile(
+private suspend fun turnOnTargetsWithProfile(
     client: HaApiClient,
     targets: List<ResolvedClimateUnit>,
     cachedStates: Map<String, EntityState>,
     isAllMode: Boolean,
+    profile: MideaPowerOnProfile,
 ): Boolean {
-    // Always refresh /api/states before turning on so secondary switches (eco/boost/sleep/screen_display)
-    // and live climate attributes are current regardless of cached widget states.
     val initialStates = client.getStates().fold(
         onSuccess = { allStates ->
             Log.i(
-                MIDEA_DEFAULT_ON_LOG_TAG,
+                MIDEA_ON_LOG_TAG,
                 "Pre-carga GET /api/states -> http=200 entidades=${allStates.size} canal=${client.lastChannel ?: "?"}",
             )
             cachedStates + allStates.associateBy { it.entityId }
@@ -519,7 +693,7 @@ private suspend fun turnOnTargetsWithDefaultProfile(
             if (err is CancellationException) throw err
             val httpCode = (err as? HaApiClient.HttpStatusException)?.statusCode?.toString() ?: "N/A"
             Log.w(
-                MIDEA_DEFAULT_ON_LOG_TAG,
+                MIDEA_ON_LOG_TAG,
                 "Pre-carga GET /api/states fallo -> http=$httpCode error=${err.message}; usando cache",
             )
             cachedStates
@@ -532,8 +706,8 @@ private suspend fun turnOnTargetsWithDefaultProfile(
     )
 
     Log.i(
-        MIDEA_DEFAULT_ON_LOG_TAG,
-        "Iniciando perfil default ON | modo=${if (isAllMode) "Todos" else "Individual"} | objetivos=${targets.size} (${targets.joinToString { "${it.label}:${it.entityId}" }})",
+        MIDEA_ON_LOG_TAG,
+        "Iniciando encendido con seleccion | modo=${if (isAllMode) "Todos" else "Individual"} | hvac=${profile.hvacMode} | temp=${profile.targetTemp ?: "n/a"} | indirect_wind=${profile.indirectWind ?: "n/a"} | fan=${profile.fanMode ?: "n/a"} | objetivos=${targets.size} (${targets.joinToString { "${it.label}:${it.entityId}" }})",
     )
 
     coroutineScope {
@@ -544,22 +718,26 @@ private suspend fun turnOnTargetsWithDefaultProfile(
                 }
                 val metadata = metadataByEntity[target.entityId]
                     ?: HaEntitiesConfig.buildFallbackMideaDeviceMetadata(target.entityId, initialStates)
-                applyDefaultOnProfileToUnit(
+                applyProfileToUnit(
                     client = client,
                     climateEntityId = target.entityId,
                     metadata = metadata,
                     initialStates = initialStates,
+                    profile = profile,
                 )
             }
         }.awaitAll()
     }
 
-    // 4) Pasada obligatoria de verificación y reintento único
+    if (profile.fanMode == null && profile.indirectWind == null) {
+        return false
+    }
+
     delay(MIDEA_VERIFY_DELAY_MS)
     val verifyStates = client.getStates().fold(
         onSuccess = { allStates ->
             Log.i(
-                MIDEA_DEFAULT_ON_LOG_TAG,
+                MIDEA_ON_LOG_TAG,
                 "[verify] GET /api/states -> http=200 entidades=${allStates.size} canal=${client.lastChannel ?: "?"}",
             )
             allStates.associateBy { it.entityId }
@@ -568,7 +746,7 @@ private suspend fun turnOnTargetsWithDefaultProfile(
             if (err is CancellationException) throw err
             val httpCode = (err as? HaApiClient.HttpStatusException)?.statusCode?.toString() ?: "N/A"
             Log.w(
-                MIDEA_DEFAULT_ON_LOG_TAG,
+                MIDEA_ON_LOG_TAG,
                 "[verify] GET /api/states fallo -> http=$httpCode error=${err.message}; omitiendo reintento",
             )
             return false
@@ -580,39 +758,59 @@ private suspend fun turnOnTargetsWithDefaultProfile(
             ?: HaEntitiesConfig.buildFallbackMideaDeviceMetadata(target.entityId, verifyStates)
         val climateState = verifyStates[target.entityId]
         val fanModeActual = climateState?.attributes?.get("fan_mode")?.trim()
-        val fanModeIsAuto = fanModeActual?.equals("auto", ignoreCase = true) == true
-
         val fanNumId = metadata.fanSpeedNumberId
         val fanNumRaw = fanNumId?.let { verifyStates[it]?.state?.trim() }
         val fanNumParsed = fanNumRaw?.toDoubleOrNull()
-        val fanNumberNotOne = fanNumId != null &&
-            fanNumRaw != null &&
-            !fanNumRaw.equals("unavailable", ignoreCase = true) &&
-            !fanNumRaw.equals("unknown", ignoreCase = true) &&
-            (fanNumParsed == null || abs(fanNumParsed - 1.0) > 0.01)
 
+        val desiredFan = profile.fanMode?.trim()?.lowercase()
+        val retryFan = when {
+            desiredFan == null -> false
+            desiredFan == "low" -> {
+                val fanModeIsAuto = fanModeActual?.equals("auto", ignoreCase = true) == true
+                val fanNumberNotOne = fanNumId != null &&
+                    fanNumRaw != null &&
+                    !fanNumRaw.equals("unavailable", ignoreCase = true) &&
+                    !fanNumRaw.equals("unknown", ignoreCase = true) &&
+                    (fanNumParsed == null || abs(fanNumParsed - 1.0) > 0.01)
+                fanModeIsAuto || fanNumberNotOne
+            }
+            else -> fanModeActual != null && !fanModeActual.equals(desiredFan, ignoreCase = true)
+        }
+
+        val desiredIndirect = profile.indirectWind
         val indirectSwitchStates = metadata.indirectWindSwitchIds.associateWith { id ->
             verifyStates[id]?.state?.trim() ?: "missing"
         }
-        val indirectSwitchOff = metadata.indirectWindSwitchIds.any { id ->
-            verifyStates[id]?.state?.trim()?.equals("off", ignoreCase = true) == true
-        }
         val climateIndirectAttr = climateState?.attributes?.get("indirect_wind")?.trim()?.lowercase()
-        val climateIndirectOff = climateIndirectAttr == "false" || climateIndirectAttr == "off"
-        val indirectWindOff = indirectSwitchOff || climateIndirectOff
+        val retryIndirectWind = when (desiredIndirect) {
+            null -> false
+            true -> {
+                val swOff = metadata.indirectWindSwitchIds.any { id ->
+                    verifyStates[id]?.state?.trim()?.equals("off", ignoreCase = true) == true
+                }
+                val attrOff = climateIndirectAttr == "false" || climateIndirectAttr == "off"
+                swOff || attrOff
+            }
+            false -> {
+                val swOn = metadata.indirectWindSwitchIds.any { id ->
+                    verifyStates[id]?.state?.trim()?.equals("on", ignoreCase = true) == true
+                }
+                val attrOn = climateIndirectAttr == "true" || climateIndirectAttr == "on"
+                swOn || attrOn
+            }
+        }
 
         val evaluation = MideaUnitVerification(
             unit = target,
             metadata = metadata,
             climateState = climateState,
-            fanModeIsAuto = fanModeIsAuto,
-            fanNumberNotOne = fanNumberNotOne,
-            indirectWindOff = indirectWindOff,
+            retryFan = retryFan,
+            retryIndirectWind = retryIndirectWind,
         )
 
         Log.i(
-            MIDEA_DEFAULT_ON_LOG_TAG,
-            "[${target.entityId}][verify] midea_device_id=${metadata.mideaDeviceId ?: "none"} | hvac=${climateState?.state ?: "?"} | temp=${climateState?.attributes?.get("temperature") ?: "?"} | fan_mode=${fanModeActual ?: "?"} | fan_num=${fanNumRaw ?: "n/a"} | indirect_switches=$indirectSwitchStates | reintento=${evaluation.needsRetry} (fanAuto=$fanModeIsAuto, fanNumNotOne=$fanNumberNotOne, indirectOff=$indirectWindOff)",
+            MIDEA_ON_LOG_TAG,
+            "[${target.entityId}][verify] midea_device_id=${metadata.mideaDeviceId ?: "none"} | hvac=${climateState?.state ?: "?"} | temp=${climateState?.attributes?.get("temperature") ?: "?"} | fan_mode=${fanModeActual ?: "?"} | fan_num=${fanNumRaw ?: "n/a"} | indirect_switches=$indirectSwitchStates | reintento=${evaluation.needsRetry} (retryFan=$retryFan, retryIndirect=$retryIndirectWind)",
         )
         evaluation
     }
@@ -620,15 +818,15 @@ private suspend fun turnOnTargetsWithDefaultProfile(
     val retryList = evaluations.filter { it.needsRetry }
     if (retryList.isEmpty()) {
         Log.i(
-            MIDEA_DEFAULT_ON_LOG_TAG,
+            MIDEA_ON_LOG_TAG,
             "[verify] Todos los equipos (${targets.size}/${targets.size}) verificados OK; sin reintento.",
         )
         return false
     }
 
     Log.w(
-        MIDEA_DEFAULT_ON_LOG_TAG,
-        "[retry] Ejecutando reintento unico (pasos c y d) para ${retryList.size}/${targets.size} equipo(s): ${retryList.joinToString { it.unit.entityId }}",
+        MIDEA_ON_LOG_TAG,
+        "[retry] Ejecutando reintento unico para ${retryList.size}/${targets.size} equipo(s): ${retryList.joinToString { it.unit.entityId }}",
     )
 
     coroutineScope {
@@ -637,34 +835,40 @@ private suspend fun turnOnTargetsWithDefaultProfile(
                 if (index > 0) {
                     delay(index * MIDEA_STAGGER_DELAY_MS)
                 }
-                val climateStateForFallback = item.climateState ?: initialStates[item.unit.entityId]
-                applyMideaFanSpeedOnePercent(
-                    client = client,
-                    climateEntityId = item.unit.entityId,
-                    metadata = item.metadata,
-                    climateState = climateStateForFallback,
-                    phase = "retry-c",
-                )
-                delay(MIDEA_AFTER_FAN_DELAY_MS)
-                applyMideaIndirectWindOn(
-                    client = client,
-                    climateEntityId = item.unit.entityId,
-                    metadata = item.metadata,
-                    phase = "retry-d",
-                )
-                delay(MIDEA_AFTER_INDIRECT_WIND_DELAY_MS)
+                if (item.retryFan && profile.fanMode != null) {
+                    val climateStateForFallback = item.climateState ?: initialStates[item.unit.entityId]
+                    applyMideaFanSelection(
+                        client = client,
+                        climateEntityId = item.unit.entityId,
+                        metadata = item.metadata,
+                        climateState = climateStateForFallback,
+                        fanMode = profile.fanMode,
+                        phase = "retry-c",
+                    )
+                    delay(MIDEA_AFTER_FAN_DELAY_MS)
+                }
+                if (item.retryIndirectWind && profile.indirectWind != null) {
+                    applyMideaIndirectWind(
+                        client = client,
+                        climateEntityId = item.unit.entityId,
+                        metadata = item.metadata,
+                        desiredOn = profile.indirectWind,
+                        phase = "retry-d",
+                    )
+                    delay(MIDEA_AFTER_INDIRECT_WIND_DELAY_MS)
+                }
             }
         }.awaitAll()
     }
 
     Log.i(
-        MIDEA_DEFAULT_ON_LOG_TAG,
+        MIDEA_ON_LOG_TAG,
         "[retry] Reintento unico finalizado para ${retryList.size} equipo(s).",
     )
     return true
 }
 
-private suspend fun dispatchMideaDefaultStep(
+private suspend fun dispatchMideaStep(
     climateEntityId: String,
     step: String,
     domain: String,
@@ -676,7 +880,7 @@ private suspend fun dispatchMideaDefaultStep(
         block().fold(
             onSuccess = { res ->
                 Log.i(
-                    MIDEA_DEFAULT_ON_LOG_TAG,
+                    MIDEA_ON_LOG_TAG,
                     "[$climateEntityId][$step] $domain/$service ($targetDesc) -> http=${res.statusCode} canal=${res.channel}",
                 )
                 res.statusCode in 200..299
@@ -685,7 +889,7 @@ private suspend fun dispatchMideaDefaultStep(
                 if (err is CancellationException) throw err
                 val httpCode = (err as? HaApiClient.HttpStatusException)?.statusCode?.toString() ?: "N/A"
                 Log.w(
-                    MIDEA_DEFAULT_ON_LOG_TAG,
+                    MIDEA_ON_LOG_TAG,
                     "[$climateEntityId][$step] $domain/$service ($targetDesc) -> http=$httpCode error=${err.message}",
                 )
                 false
@@ -695,26 +899,45 @@ private suspend fun dispatchMideaDefaultStep(
         throw e
     } catch (e: Exception) {
         Log.w(
-            MIDEA_DEFAULT_ON_LOG_TAG,
+            MIDEA_ON_LOG_TAG,
             "[$climateEntityId][$step] $domain/$service ($targetDesc) -> error=${e.javaClass.simpleName}: ${e.message}",
         )
         false
     }
 }
 
-private suspend fun applyMideaFanSpeedOnePercent(
+private suspend fun applyMideaFanSelection(
     client: HaApiClient,
     climateEntityId: String,
     metadata: MideaDeviceMetadata,
     climateState: EntityState?,
+    fanMode: String,
     phase: String,
 ): Boolean {
+    val normalized = fanMode.trim().lowercase()
+    if (normalized != "low") {
+        return dispatchMideaStep(
+            climateEntityId = climateEntityId,
+            step = "$phase-fan-mode",
+            domain = "climate",
+            service = "set_fan_mode",
+            targetDesc = "entity=$climateEntityId, fan_mode=$normalized",
+        ) {
+            client.callServiceWithResult(
+                domain = "climate",
+                service = "set_fan_mode",
+                entityId = climateEntityId,
+                payload = mapOf("fan_mode" to normalized),
+            )
+        }
+    }
+
     var fanAttrSucceeded = false
     var fanNumberSucceeded = false
 
     val mideaDeviceId = metadata.mideaDeviceId
     if (mideaDeviceId != null) {
-        fanAttrSucceeded = dispatchMideaDefaultStep(
+        fanAttrSucceeded = dispatchMideaStep(
             climateEntityId = climateEntityId,
             step = "$phase-fan-attr",
             domain = "midea_ac_lan",
@@ -731,7 +954,7 @@ private suspend fun applyMideaFanSpeedOnePercent(
 
     val fanNumberId = metadata.fanSpeedNumberId
     if (fanNumberId != null) {
-        fanNumberSucceeded = dispatchMideaDefaultStep(
+        fanNumberSucceeded = dispatchMideaStep(
             climateEntityId = climateEntityId,
             step = "$phase-fan-num",
             domain = "number",
@@ -749,7 +972,7 @@ private suspend fun applyMideaFanSpeedOnePercent(
 
     if (!fanAttrSucceeded && !fanNumberSucceeded) {
         val fallbackFanMode = HaEntitiesConfig.selectMideaMinimumFanMode(climateState)
-        return dispatchMideaDefaultStep(
+        return dispatchMideaStep(
             climateEntityId = climateEntityId,
             step = "$phase-fan-fallback",
             domain = "climate",
@@ -768,10 +991,11 @@ private suspend fun applyMideaFanSpeedOnePercent(
     return true
 }
 
-private suspend fun applyMideaIndirectWindOn(
+private suspend fun applyMideaIndirectWind(
     client: HaApiClient,
     climateEntityId: String,
     metadata: MideaDeviceMetadata,
+    desiredOn: Boolean,
     phase: String,
 ): Boolean {
     var anySucceeded = false
@@ -779,17 +1003,17 @@ private suspend fun applyMideaIndirectWindOn(
     val mideaDeviceId = metadata.mideaDeviceId
     if (mideaDeviceId != null) {
         if (
-            dispatchMideaDefaultStep(
+            dispatchMideaStep(
                 climateEntityId = climateEntityId,
                 step = "$phase-indirect-attr",
                 domain = "midea_ac_lan",
                 service = "set_attribute",
-                targetDesc = "device_id=$mideaDeviceId, indirect_wind=true",
+                targetDesc = "device_id=$mideaDeviceId, indirect_wind=$desiredOn",
             ) {
                 client.callMideaSetAttributeWithResult(
                     mideaDeviceId = mideaDeviceId,
                     attribute = "indirect_wind",
-                    value = true,
+                    value = desiredOn,
                 )
             }
         ) {
@@ -797,18 +1021,19 @@ private suspend fun applyMideaIndirectWindOn(
         }
     }
 
+    val swService = if (desiredOn) "turn_on" else "turn_off"
     metadata.indirectWindSwitchIds.forEach { switchId ->
         if (
-            dispatchMideaDefaultStep(
+            dispatchMideaStep(
                 climateEntityId = climateEntityId,
                 step = "$phase-indirect-sw",
                 domain = "switch",
-                service = "turn_on",
+                service = swService,
                 targetDesc = "entity=$switchId",
             ) {
                 client.callServiceWithResult(
                     domain = "switch",
-                    service = "turn_on",
+                    service = swService,
                     entityId = switchId,
                 )
             }
@@ -820,147 +1045,83 @@ private suspend fun applyMideaIndirectWindOn(
     return anySucceeded
 }
 
-private suspend fun applyDefaultOnProfileToUnit(
+private suspend fun applyProfileToUnit(
     client: HaApiClient,
     climateEntityId: String,
     metadata: MideaDeviceMetadata,
     initialStates: Map<String, EntityState>,
+    profile: MideaPowerOnProfile,
 ) {
     val climateState = initialStates[climateEntityId]
-    val swingOff = HaEntitiesConfig.resolveSwingOffMode(climateState)
-    val presetNone = HaEntitiesConfig.resolvePresetNoneMode(climateState)
 
     Log.i(
-        MIDEA_DEFAULT_ON_LOG_TAG,
-        "[$climateEntityId] Secuencia ON | midea_device_id=${metadata.mideaDeviceId ?: "none"} | fan_num=${metadata.fanSpeedNumberId ?: "none"} | indirect_sw=${metadata.indirectWindSwitchIds.joinToString(",").ifEmpty { "none" }} | swing_off=${swingOff ?: "none"} | preset_none=${presetNone ?: "none"}",
+        MIDEA_ON_LOG_TAG,
+        "[$climateEntityId] Secuencia ON | midea_device_id=${metadata.mideaDeviceId ?: "none"} | hvac=${profile.hvacMode} | temp=${profile.targetTemp ?: "n/a"} | fan=${profile.fanMode ?: "n/a"} | indirect_wind=${profile.indirectWind ?: "n/a"}",
     )
 
-    // a) Encender en frío -> esperar 450 ms
-    dispatchMideaDefaultStep(
+    // a) Encender con el hvac_mode solicitado -> esperar 450 ms
+    dispatchMideaStep(
         climateEntityId = climateEntityId,
         step = "a-hvac",
         domain = "climate",
         service = "set_hvac_mode",
-        targetDesc = "entity=$climateEntityId, hvac_mode=cool",
+        targetDesc = "entity=$climateEntityId, hvac_mode=${profile.hvacMode}",
     ) {
         client.callMideaClimateSilentlyWithResult(
             climateEntityId = climateEntityId,
             service = "set_hvac_mode",
-            payload = mapOf("hvac_mode" to "cool"),
+            payload = mapOf("hvac_mode" to profile.hvacMode),
             syncedStates = initialStates,
         )
     }
     delay(MIDEA_AFTER_HVAC_DELAY_MS)
 
-    // b) Fijar temperatura en 24.0 °C -> esperar 900 ms
-    dispatchMideaDefaultStep(
-        climateEntityId = climateEntityId,
-        step = "b-temp",
-        domain = "climate",
-        service = "set_temperature",
-        targetDesc = "entity=$climateEntityId, temp=$MIDEA_DEFAULT_COOL_TEMP, hvac_mode=cool",
-    ) {
-        client.callServiceWithResult(
+    // b) Fijar temperatura seleccionada en el widget (si está definida)
+    if (profile.targetTemp != null) {
+        dispatchMideaStep(
+            climateEntityId = climateEntityId,
+            step = "b-temp",
             domain = "climate",
             service = "set_temperature",
-            entityId = climateEntityId,
-            payload = mapOf(
-                "temperature" to MIDEA_DEFAULT_COOL_TEMP,
-                "hvac_mode" to "cool",
-            ),
+            targetDesc = "entity=$climateEntityId, temp=${profile.targetTemp}, hvac_mode=${profile.hvacMode}",
+        ) {
+            client.callServiceWithResult(
+                domain = "climate",
+                service = "set_temperature",
+                entityId = climateEntityId,
+                payload = mapOf(
+                    "temperature" to profile.targetTemp,
+                    "hvac_mode" to profile.hvacMode,
+                ),
+            )
+        }
+        delay(MIDEA_AFTER_TEMP_DELAY_MS)
+    }
+
+    // c) Fijar ventilador seleccionado (si está definido)
+    if (profile.fanMode != null) {
+        applyMideaFanSelection(
+            client = client,
+            climateEntityId = climateEntityId,
+            metadata = metadata,
+            climateState = climateState,
+            fanMode = profile.fanMode,
+            phase = "c",
         )
+        delay(MIDEA_AFTER_FAN_DELAY_MS)
     }
-    delay(MIDEA_AFTER_TEMP_DELAY_MS)
 
-    // c) Fijar ventilador exacto al 1% (NO dejar en Auto) -> esperar 450 ms
-    applyMideaFanSpeedOnePercent(
-        client = client,
-        climateEntityId = climateEntityId,
-        metadata = metadata,
-        climateState = climateState,
-        phase = "c",
-    )
-    delay(MIDEA_AFTER_FAN_DELAY_MS)
-
-    // d) Activar "Evitar viento directo" (indirect_wind) -> esperar 350 ms
-    applyMideaIndirectWindOn(
-        client = client,
-        climateEntityId = climateEntityId,
-        metadata = metadata,
-        phase = "d",
-    )
-    delay(MIDEA_AFTER_INDIRECT_WIND_DELAY_MS)
-
-    // e) Desactivar swing y modos secundarios
-    if (swingOff != null) {
-        dispatchMideaDefaultStep(
+    // d) Fijar "Evitar viento directo" (indirect_wind) según booleano seleccionado
+    if (profile.indirectWind != null) {
+        applyMideaIndirectWind(
+            client = client,
             climateEntityId = climateEntityId,
-            step = "e-swing",
-            domain = "climate",
-            service = "set_swing_mode",
-            targetDesc = "entity=$climateEntityId, swing_mode=$swingOff",
-        ) {
-            client.callServiceWithResult(
-                domain = "climate",
-                service = "set_swing_mode",
-                entityId = climateEntityId,
-                payload = mapOf("swing_mode" to swingOff),
-            )
-        }
+            metadata = metadata,
+            desiredOn = profile.indirectWind,
+            phase = "d",
+        )
+        delay(MIDEA_AFTER_INDIRECT_WIND_DELAY_MS)
     }
-    if (presetNone != null) {
-        dispatchMideaDefaultStep(
-            climateEntityId = climateEntityId,
-            step = "e-preset",
-            domain = "climate",
-            service = "set_preset_mode",
-            targetDesc = "entity=$climateEntityId, preset_mode=$presetNone",
-        ) {
-            client.callServiceWithResult(
-                domain = "climate",
-                service = "set_preset_mode",
-                entityId = climateEntityId,
-                payload = mapOf("preset_mode" to presetNone),
-            )
-        }
-    }
-
-    val mideaDeviceId = metadata.mideaDeviceId
-    if (mideaDeviceId != null) {
-        HaEntitiesConfig.MIDEA_SECONDARY_OFF_ATTRIBUTES.forEach { attr ->
-            dispatchMideaDefaultStep(
-                climateEntityId = climateEntityId,
-                step = "e-attr-$attr",
-                domain = "midea_ac_lan",
-                service = "set_attribute",
-                targetDesc = "device_id=$mideaDeviceId, $attr=false",
-            ) {
-                client.callMideaSetAttributeWithResult(
-                    mideaDeviceId = mideaDeviceId,
-                    attribute = attr,
-                    value = false,
-                )
-            }
-        }
-    }
-
-    metadata.secondarySwitchIds
-        .filter { switchId -> initialStates[switchId]?.state?.trim()?.equals("on", ignoreCase = true) == true }
-        .forEach { switchId ->
-            dispatchMideaDefaultStep(
-                climateEntityId = climateEntityId,
-                step = "e-secondary-sw",
-                domain = "switch",
-                service = "turn_off",
-                targetDesc = "entity=$switchId",
-            ) {
-                client.callServiceWithResult(
-                    domain = "switch",
-                    service = "turn_off",
-                    entityId = switchId,
-                )
-            }
-        }
 }
 
 class ClimateTempDeltaAction : ActionCallback {
@@ -973,12 +1134,15 @@ class ClimateTempDeltaAction : ActionCallback {
         val direction = parameters[HaWidgetActionKeys.TEMP_DIRECTION] ?: return
         val store = WidgetStateStore(appContext)
         val snapshot = store.getSnapshot()
-        val targets = resolveTargetClimateUnits(snapshot, parameters[HaWidgetActionKeys.CLIMATE_ZONE])
+        val effectiveZone = resolveEffectiveClimateZone(snapshot, parameters[HaWidgetActionKeys.CLIMATE_ZONE])
+        val targets = resolveTargetClimateUnits(snapshot, effectiveZone)
         if (targets.isEmpty()) return
 
         val onTargets = targets.filter { it.isOn }
         val pool = onTargets.ifEmpty { targets }
-        val currentTarget = pool.mapNotNull { it.targetTemp }.average().takeIf { !it.isNaN() }
+        val localSelection = snapshot.climateSelectionFor(effectiveZone)
+        val effective = resolveEffectiveClimateSelection(targets, snapshot.entities, localSelection)
+        val currentTarget = effective.targetTemp
             ?: pool.mapNotNull { it.currentTemp }.average().takeIf { !it.isNaN() }
             ?: 22.0
 
@@ -989,14 +1153,19 @@ class ClimateTempDeltaAction : ActionCallback {
         val step = targets.firstOrNull()?.step ?: 0.5
 
         val snappedCurrent = (currentTarget / step).roundToInt() * step
-        val nextTemp = (snappedCurrent + direction * step)
-            .let { (it / step).roundToInt() * step }
-            .coerceIn(safeMin, safeMax)
+        val nextTemp = snapAndClampTemp(snappedCurrent + direction * step, step, safeMin, safeMax)
+
+        store.updateClimateSelection(effectiveZone) { it.copy(targetTemp = nextTemp) }
+        HaDashboardWidget().updateAll(appContext)
+
+        if (onTargets.isEmpty()) {
+            return
+        }
 
         val client = HaApiClient(SettingsStore(appContext))
         val anySuccess = executeClimateServiceOnTargets(
             client = client,
-            targets = targets,
+            targets = onTargets,
             service = "set_temperature",
             payload = mapOf("temperature" to nextTemp),
             syncedStates = snapshot.entities,
@@ -1016,55 +1185,66 @@ class ClimateSetModeAction : ActionCallback {
         parameters: ActionParameters,
     ) {
         val appContext = context.applicationContext
-        val mode = parameters[HaWidgetActionKeys.HVAC_MODE] ?: return
-        val snapshot = WidgetStateStore(appContext).getSnapshot()
+        val mode = parameters[HaWidgetActionKeys.HVAC_MODE]?.trim()?.lowercase() ?: return
+        val store = WidgetStateStore(appContext)
+        val snapshot = store.getSnapshot()
         val effectiveZone = resolveEffectiveClimateZone(snapshot, parameters[HaWidgetActionKeys.CLIMATE_ZONE])
         val isAllMode = isAllClimateZone(effectiveZone)
-        val targets = resolveTargetClimateUnits(snapshot, effectiveZone)
-        if (targets.isEmpty()) return
+        val client = HaApiClient(appContext)
 
-        // If all targets are currently OFF and user taps "Frío", apply the 24.0 C default-on profile.
-        // Never re-apply this profile when any target is already ON or for other modes.
-        if (mode.equals("cool", ignoreCase = true) && targets.none { it.isOn }) {
-            val client = HaApiClient(appContext)
-            val turnOnTargets = resolveTargetClimateUnits(
-                entities = snapshot.entities,
-                zone = effectiveZone,
-                includeAllSlotsWhenAll = isAllMode,
-            )
-            if (turnOnTargets.isEmpty()) return
-            ensureRealtimeRunning(appContext)
-            val job = MideaDefaultOnCoordinator.launchExclusive {
-                val needsPostDelay = turnOnTargetsWithDefaultProfile(
-                    client = client,
-                    targets = turnOnTargets,
-                    cachedStates = snapshot.entities,
-                    isAllMode = isAllMode,
-                )
-                if (needsPostDelay) {
-                    delay(400L)
-                }
-                HaSyncWorker.syncNow(appContext)
+        var workingEntities = snapshot.entities
+        val cachedUnits = HaEntitiesConfig.resolveMideaUnits(workingEntities)
+        if (cachedUnits.count { it.exists } < HaEntitiesConfig.CLIMATE_SLOTS.size) {
+            client.getStates().onSuccess { freshStates ->
+                workingEntities = workingEntities + freshStates.associateBy { it.entityId }
             }
-            withTimeoutOrNull(MIDEA_BROADCAST_AWAIT_MS) {
-                job.join()
-            }
-            return
         }
 
-        val client = HaApiClient(SettingsStore(appContext))
-        val anySuccess = executeClimateServiceOnTargets(
-            client = client,
-            targets = targets,
-            service = "set_hvac_mode",
-            payload = mapOf("hvac_mode" to mode),
-            syncedStates = snapshot.entities,
+        val turnOnTargets = resolveTargetClimateUnits(
+            entities = workingEntities,
+            zone = effectiveZone,
+            includeAllSlotsWhenAll = isAllMode,
         )
-        if (anySuccess) {
-            delay(400L)
+        if (turnOnTargets.isEmpty()) return
+
+        val effective = resolveEffectiveClimateSelection(
+            targets = turnOnTargets,
+            entities = workingEntities,
+            localSelection = snapshot.climateSelectionFor(effectiveZone),
+        )
+        val profile = MideaPowerOnProfile(
+            hvacMode = mode,
+            targetTemp = effective.targetTemp,
+            indirectWind = effective.indirectWind,
+            fanMode = effective.fanMode,
+        )
+
+        store.updateClimateSelection(effectiveZone) { prev ->
+            prev.copy(
+                hvacMode = mode,
+                targetTemp = profile.targetTemp ?: prev.targetTemp,
+                indirectWind = profile.indirectWind ?: prev.indirectWind,
+                fanMode = profile.fanMode ?: prev.fanMode,
+            )
         }
-        HaSyncWorker.syncNow(appContext)
+
         ensureRealtimeRunning(appContext)
+        val job = MideaPowerOnCoordinator.launchExclusive {
+            val needsPostDelay = turnOnTargetsWithProfile(
+                client = client,
+                targets = turnOnTargets,
+                cachedStates = workingEntities,
+                isAllMode = isAllMode,
+                profile = profile,
+            )
+            if (needsPostDelay) {
+                delay(400L)
+            }
+            HaSyncWorker.syncNow(appContext)
+        }
+        withTimeoutOrNull(MIDEA_BROADCAST_AWAIT_MS) {
+            job.join()
+        }
     }
 }
 
@@ -1075,49 +1255,47 @@ class ClimateToggleIndirectWindAction : ActionCallback {
         parameters: ActionParameters,
     ) {
         val appContext = context.applicationContext
-        val snapshot = WidgetStateStore(appContext).getSnapshot()
+        val store = WidgetStateStore(appContext)
+        val snapshot = store.getSnapshot()
         val effectiveZone = resolveEffectiveClimateZone(snapshot, parameters[HaWidgetActionKeys.CLIMATE_ZONE])
         val targets = resolveTargetClimateUnits(snapshot, effectiveZone)
         if (targets.isEmpty()) return
 
-        val activeTargets = targets.filter { it.isOn }.ifEmpty { targets }
-        val currentlyOn = activeTargets.any { unit ->
-            val attr = snapshot.entities[unit.entityId]?.attributes?.get("indirect_wind")?.trim()?.lowercase()
-            if (attr == "true" || attr == "on") {
-                true
-            } else {
-                HaEntitiesConfig.resolveMideaAuxSwitches(unit.entityId, snapshot.entities)
-                    .indirectWindSwitches
-                    .any { it.state.trim().equals("on", ignoreCase = true) }
-            }
-        }
+        val onTargets = targets.filter { it.isOn }
+        val effective = resolveEffectiveClimateSelection(
+            targets = targets,
+            entities = snapshot.entities,
+            localSelection = snapshot.climateSelectionFor(effectiveZone),
+        )
+        val currentlyOn = effective.indirectWind ?: false
         val desiredOn = !currentlyOn
+
+        store.updateClimateSelection(effectiveZone) { it.copy(indirectWind = desiredOn) }
+        HaDashboardWidget().updateAll(appContext)
+
+        if (onTargets.isEmpty()) {
+            return
+        }
 
         val client = HaApiClient(appContext)
         val metadataByEntity = client.resolveMideaDeviceMetadata(
-            climateEntityIds = activeTargets.map { it.entityId },
+            climateEntityIds = onTargets.map { it.entityId },
             cachedStates = snapshot.entities,
         )
 
         var anySuccess = false
         coroutineScope {
-            activeTargets.map { target ->
+            onTargets.map { target ->
                 async {
                     val metadata = metadataByEntity[target.entityId]
                         ?: HaEntitiesConfig.buildFallbackMideaDeviceMetadata(target.entityId, snapshot.entities)
-                    var unitSuccess = false
-                    metadata.mideaDeviceId?.let { devId ->
-                        if (client.callMideaSetAttributeWithResult(devId, "indirect_wind", desiredOn).isSuccess) {
-                            unitSuccess = true
-                        }
-                    }
-                    val swService = if (desiredOn) "turn_on" else "turn_off"
-                    metadata.indirectWindSwitchIds.forEach { switchId ->
-                        if (client.callServiceWithResult("switch", swService, switchId).isSuccess) {
-                            unitSuccess = true
-                        }
-                    }
-                    unitSuccess
+                    applyMideaIndirectWind(
+                        client = client,
+                        climateEntityId = target.entityId,
+                        metadata = metadata,
+                        desiredOn = desiredOn,
+                        phase = "toggle",
+                    )
                 }
             }.awaitAll().forEach { if (it) anySuccess = true }
         }
@@ -1137,15 +1315,25 @@ class ClimateSetFanAction : ActionCallback {
         parameters: ActionParameters,
     ) {
         val appContext = context.applicationContext
-        val fanMode = parameters[HaWidgetActionKeys.FAN_MODE] ?: return
-        val snapshot = WidgetStateStore(appContext).getSnapshot()
-        val targets = resolveTargetClimateUnits(snapshot, parameters[HaWidgetActionKeys.CLIMATE_ZONE])
+        val fanMode = parameters[HaWidgetActionKeys.FAN_MODE]?.trim()?.lowercase() ?: return
+        val store = WidgetStateStore(appContext)
+        val snapshot = store.getSnapshot()
+        val effectiveZone = resolveEffectiveClimateZone(snapshot, parameters[HaWidgetActionKeys.CLIMATE_ZONE])
+        val targets = resolveTargetClimateUnits(snapshot, effectiveZone)
         if (targets.isEmpty()) return
+
+        store.updateClimateSelection(effectiveZone) { it.copy(fanMode = fanMode) }
+        HaDashboardWidget().updateAll(appContext)
+
+        val onTargets = targets.filter { it.isOn }
+        if (onTargets.isEmpty()) {
+            return
+        }
 
         val client = HaApiClient(SettingsStore(appContext))
         val anySuccess = executeClimateServiceOnTargets(
             client = client,
-            targets = targets,
+            targets = onTargets,
             service = "set_fan_mode",
             payload = mapOf("fan_mode" to fanMode),
             syncedStates = snapshot.entities,

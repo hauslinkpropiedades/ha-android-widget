@@ -23,6 +23,13 @@ private val Context.widgetStateDataStore: DataStore<Preferences> by preferencesD
     name = "ha_widget_state"
 )
 
+data class ClimateLocalSelection(
+    val hvacMode: String? = null,
+    val targetTemp: Double? = null,
+    val indirectWind: Boolean? = null,
+    val fanMode: String? = null,
+)
+
 data class WidgetStateSnapshot(
     val entities: Map<String, EntityState> = emptyMap(),
     val temperatureSensors: List<ResolvedTemperatureSensor> = HaEntitiesConfig.resolveTemperatureSensors(entities),
@@ -31,7 +38,16 @@ data class WidgetStateSnapshot(
     val updatedAtMillis: Long = 0L,
     val errorMessage: String? = null,
     val selectedClimateZone: String = HaEntitiesConfig.CLIMATE_ZONE_ALL,
-)
+    val climateSelections: Map<String, ClimateLocalSelection> = emptyMap(),
+) {
+    fun climateSelectionFor(zone: String): ClimateLocalSelection {
+        val key = normalizeClimateZoneKey(zone)
+        return climateSelections[key] ?: ClimateLocalSelection()
+    }
+}
+
+private fun normalizeClimateZoneKey(zone: String): String =
+    zone.trim().ifBlank { HaEntitiesConfig.CLIMATE_ZONE_ALL }
 
 class WidgetStateStore(private val context: Context) {
 
@@ -42,10 +58,12 @@ class WidgetStateStore(private val context: Context) {
         val UPDATED_AT_MILLIS = longPreferencesKey("updated_at_millis")
         val ERROR_MESSAGE = stringPreferencesKey("error_message")
         val SELECTED_CLIMATE_ZONE = stringPreferencesKey("selected_climate_zone")
+        val CLIMATE_SELECTIONS_JSON = stringPreferencesKey("climate_selections_json")
     }
 
     val snapshotFlow: Flow<WidgetStateSnapshot> = context.widgetStateDataStore.data.map { prefs ->
         val decodedEntities = decodeEntities(prefs[Keys.STATES_JSON].orEmpty())
+        val decodedSelections = decodeClimateSelections(prefs[Keys.CLIMATE_SELECTIONS_JSON].orEmpty())
         WidgetStateSnapshot(
             entities = decodedEntities,
             temperatureSensors = HaEntitiesConfig.resolveTemperatureSensors(decodedEntities),
@@ -56,15 +74,29 @@ class WidgetStateStore(private val context: Context) {
             selectedClimateZone = prefs[Keys.SELECTED_CLIMATE_ZONE]
                 ?.takeIf { it.isNotBlank() }
                 ?: HaEntitiesConfig.CLIMATE_ZONE_ALL,
+            climateSelections = decodedSelections,
         )
     }
 
     suspend fun getSnapshot(): WidgetStateSnapshot = snapshotFlow.first()
 
     suspend fun setSelectedClimateZone(zone: String) {
-        val normalized = zone.trim().ifBlank { HaEntitiesConfig.CLIMATE_ZONE_ALL }
+        val normalized = normalizeClimateZoneKey(zone)
         context.widgetStateDataStore.edit { prefs ->
             prefs[Keys.SELECTED_CLIMATE_ZONE] = normalized
+        }
+    }
+
+    suspend fun updateClimateSelection(
+        zone: String,
+        transform: (ClimateLocalSelection) -> ClimateLocalSelection,
+    ) {
+        val key = normalizeClimateZoneKey(zone)
+        context.widgetStateDataStore.edit { prefs ->
+            val currentMap = decodeClimateSelections(prefs[Keys.CLIMATE_SELECTIONS_JSON].orEmpty()).toMutableMap()
+            val updated = transform(currentMap[key] ?: ClimateLocalSelection())
+            currentMap[key] = updated
+            prefs[Keys.CLIMATE_SELECTIONS_JSON] = encodeClimateSelections(currentMap)
         }
     }
 
@@ -108,6 +140,53 @@ class WidgetStateStore(private val context: Context) {
             } else {
                 prefs.remove(Keys.ERROR_MESSAGE)
             }
+        }
+    }
+
+    private fun encodeClimateSelections(selections: Map<String, ClimateLocalSelection>): String {
+        val root = buildJsonObject {
+            selections.forEach { (zoneKey, sel) ->
+                putJsonObject(zoneKey) {
+                    sel.hvacMode?.let { put("hvac_mode", it) }
+                    sel.targetTemp?.let { put("target_temp", it) }
+                    sel.indirectWind?.let { put("indirect_wind", it) }
+                    sel.fanMode?.let { put("fan_mode", it) }
+                }
+            }
+        }
+        return root.toString()
+    }
+
+    private fun decodeClimateSelections(rawJson: String): Map<String, ClimateLocalSelection> {
+        if (rawJson.isBlank()) return emptyMap()
+        return try {
+            val root = Json.parseToJsonElement(rawJson).jsonObject
+            buildMap {
+                root.forEach { (zoneKey, element) ->
+                    val obj = element as? JsonObject ?: return@forEach
+                    val hvacMode = obj["hvac_mode"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                    val targetTemp = obj["target_temp"]?.jsonPrimitive?.content?.toDoubleOrNull()
+                    val indirectWind = obj["indirect_wind"]?.jsonPrimitive?.content?.lowercase()?.let { raw ->
+                        when (raw) {
+                            "true" -> true
+                            "false" -> false
+                            else -> null
+                        }
+                    }
+                    val fanMode = obj["fan_mode"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                    put(
+                        zoneKey,
+                        ClimateLocalSelection(
+                            hvacMode = hvacMode,
+                            targetTemp = targetTemp,
+                            indirectWind = indirectWind,
+                            fanMode = fanMode,
+                        ),
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            emptyMap()
         }
     }
 

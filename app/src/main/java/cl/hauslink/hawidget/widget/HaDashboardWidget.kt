@@ -40,6 +40,7 @@ import androidx.glance.text.TextAlign
 import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
 import cl.hauslink.hawidget.R
+import cl.hauslink.hawidget.data.ClimateLocalSelection
 import cl.hauslink.hawidget.data.EntityState
 import cl.hauslink.hawidget.data.HaEntitiesConfig
 import cl.hauslink.hawidget.data.ResolvedClimateUnit
@@ -49,7 +50,6 @@ import cl.hauslink.hawidget.data.WidgetStateStore
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private object BentoWidgetColors {
@@ -137,6 +137,7 @@ private fun BentoDashboardContent(snapshot: WidgetStateSnapshot) {
             units = mideaUnits,
             entities = entities,
             selectedZone = snapshot.selectedClimateZone,
+            localSelection = snapshot.climateSelectionFor(snapshot.selectedClimateZone),
             isCompact = isCompactHeight,
             isNarrow = isNarrowWidth,
             modifier = GlanceModifier
@@ -459,6 +460,7 @@ private fun MideaClimateCard(
     units: List<ResolvedClimateUnit>,
     entities: Map<String, EntityState>,
     selectedZone: String,
+    localSelection: ClimateLocalSelection,
     isCompact: Boolean,
     isNarrow: Boolean,
     modifier: GlanceModifier = GlanceModifier,
@@ -478,63 +480,34 @@ private fun MideaClimateCard(
     val avgText = avgAmbient?.let { String.format(Locale.US, "%.1f°", it) } ?: "--°"
     val summaryText = "${onUnits.size}/${units.size} ON · $avgText prom."
 
-    val minTemp = onlineUnits.maxOfOrNull { it.minTemp } ?: 16.0
-    val maxTemp = onlineUnits.minOfOrNull { it.maxTemp } ?: 30.0
-    val safeMin = if (minTemp <= maxTemp) minTemp else 16.0
-    val safeMax = if (minTemp <= maxTemp) maxTemp else 30.0
-    val step = onlineUnits.firstOrNull()?.step ?: 0.5
-
-    val targetPool = (onUnits.ifEmpty { onlineUnits }).mapNotNull { it.targetTemp }
-    val rawMasterTarget = targetPool.takeIf { it.isNotEmpty() }?.average()
-    val masterTarget = rawMasterTarget?.let {
-        ((it / step).roundToInt() * step).coerceIn(safeMin, safeMax)
-    }
-
-    val masterMode = if (onUnits.isEmpty()) {
-        "off"
-    } else if (onUnits.all { it.mode == onUnits.first().mode }) {
-        onUnits.first().mode
+    val targetUnits = if (isMasterView) {
+        onlineUnits.ifEmpty { units }
     } else {
-        majorityValue(onUnits.map { it.mode }, listOf("cool", "heat", "auto")) ?: "cool"
+        listOf(selectedUnit)
     }
+    val effective = resolveEffectiveClimateSelection(
+        targets = targetUnits,
+        entities = entities,
+        localSelection = localSelection,
+    )
 
-    val fanPool = (onUnits.ifEmpty { onlineUnits }).map { it.fanMode }
-    val masterFan = majorityValue(fanPool) ?: "auto"
-
-    val activeTargetTemp = if (isMasterView) {
-        masterTarget
-    } else {
-        selectedUnit.targetTemp?.let {
-            val uMin = if (selectedUnit.minTemp <= selectedUnit.maxTemp) selectedUnit.minTemp else 16.0
-            val uMax = if (selectedUnit.minTemp <= selectedUnit.maxTemp) selectedUnit.maxTemp else 30.0
-            ((it / selectedUnit.step).roundToInt() * selectedUnit.step).coerceIn(uMin, uMax)
-        }
-    }
-    val activeMode = if (isMasterView) masterMode else selectedUnit.mode
-    val activeFan = (if (isMasterView) masterFan else selectedUnit.fanMode).lowercase()
-    val isPowerOn = if (isMasterView) onUnits.isNotEmpty() else selectedUnit.isOn
+    val activeTargetTemp = effective.targetTemp
+    val activeMode = effective.hvacMode ?: "off"
+    val activeFan = effective.fanMode?.lowercase().orEmpty()
+    val isPowerOn = effective.isPowerOn
 
     val activeIsOff = activeMode == "off" || !canControl
     val activeIsCool = activeMode == "cool" && !activeIsOff
     val activeIsHeat = activeMode == "heat" && !activeIsOff
     val activeIsAuto = activeMode == "auto" && !activeIsOff
 
-    val fanCheckUnits = if (isMasterView) onUnits else listOfNotNull(selectedUnit)
-    val fanIsOnePercent = fanCheckUnits.any { unit ->
-        val numId = HaEntitiesConfig.resolveMideaFanSpeedNumberId(unit.entityId, entities)
-        val numVal = numId?.let { entities[it]?.state?.trim()?.toDoubleOrNull() }
-        numVal != null && abs(numVal - 1.0) <= 0.05
-    }
+    val fanIsOnePercent = effective.fanIsOnePercent
     val fanIsLow = activeFan in LOW_FAN_MODES || fanIsOnePercent
     val fanIsAuto = !fanIsOnePercent && activeFan == "auto"
     val fanIsMedium = !fanIsOnePercent && (activeFan == "medium" || activeFan == "med")
     val fanIsHigh = !fanIsOnePercent && activeFan == "high"
 
-    val indirectWindActive = if (isMasterView) {
-        onUnits.any { isUnitIndirectWindOn(it.entityId, entities) }
-    } else {
-        selectedUnit.isOn && isUnitIndirectWindOn(selectedUnit.entityId, entities)
-    }
+    val indirectWindActive = effective.indirectWind == true
 
     val targetStr = activeTargetTemp?.let { formatTempCompact(it) } ?: "--°"
     val activeAmbientTemp = if (isMasterView) avgAmbient else selectedUnit.currentTemp
@@ -1575,38 +1548,6 @@ private fun resolveConnectionChannelLabel(snapshot: WidgetStateSnapshot): String
 private fun resolveLightDisplayLabel(entityId: String): String =
     LIGHT_DISPLAY_LABELS[entityId]
         ?: HaEntitiesConfig.resolveLightLabel(entityId).replaceFirstChar { it.uppercase() }
-
-private fun isUnitIndirectWindOn(
-    climateEntityId: String,
-    entities: Map<String, EntityState>,
-): Boolean {
-    val attr = entities[climateEntityId]?.attributes?.get("indirect_wind")?.trim()?.lowercase()
-    if (attr == "true" || attr == "on") return true
-    return HaEntitiesConfig.resolveMideaAuxSwitches(climateEntityId, entities)
-        .indirectWindSwitches
-        .any { it.state.trim().equals("on", ignoreCase = true) }
-}
-
-private fun majorityValue(values: List<String>, tieOrder: List<String> = emptyList()): String? {
-    if (values.isEmpty()) return null
-    val counts = linkedMapOf<String, Int>()
-    values.forEach { v -> counts[v] = (counts[v] ?: 0) + 1 }
-    var best: String? = null
-    var bestCount = -1
-    counts.forEach { (value, count) ->
-        if (count > bestCount) {
-            best = value
-            bestCount = count
-        } else if (count == bestCount && best != null) {
-            val valRank = tieOrder.indexOf(value)
-            val bestRank = tieOrder.indexOf(best)
-            if (valRank != -1 && (bestRank == -1 || valRank < bestRank)) {
-                best = value
-            }
-        }
-    }
-    return best
-}
 
 private fun formatTempCompact(temp: Double): String {
     val roundedHalf = (temp * 2.0).roundToInt() / 2.0
